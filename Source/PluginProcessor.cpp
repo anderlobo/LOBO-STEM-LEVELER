@@ -45,7 +45,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout StemLevelerAudioProcessor::c
 
     params.push_back (std::make_unique<juce::AudioParameterFloat> (
         juce::ParameterID { "maxRangeDb", 1 }, "Rango Maximo (dB)",
-        juce::NormalisableRange<float> (3.0f, 24.0f, 1.0f), 15.0f));
+        juce::NormalisableRange<float> (3.0f, 24.0f, 1.0f), 24.0f));
 
     params.push_back (std::make_unique<juce::AudioParameterFloat> (
         juce::ParameterID { "trimDb", 1 }, "Trim Manual (dB)",
@@ -384,8 +384,8 @@ void StemLevelerAudioProcessor::finishHop (const Settings& s)
     const float activityDb = s.usePeak ? nowPeakDb : nowRmsDb;
     const bool active = activityDb >= s.floorDb;
     refLevelDb = juce::jmax (nowPeakDb, refLevelDb - 6.0f * hopSec);
-    const bool fading  = nowRmsDb < ringRmsDb (60, 20) - 1.0f; // frente a hace 150 ms
-    const bool residue = nowPeakDb < refLevelDb - 20.0f;
+    const bool fading  = nowRmsDb < ringRmsDb (30, 20) - 1.0f; // frente a hace 75 ms
+    const bool residue = nowPeakDb < refLevelDb - 22.0f;
 
     if (active)
     {
@@ -397,17 +397,18 @@ void StemLevelerAudioProcessor::finishHop (const Settings& s)
         }
         if (wanted > rideDb && ! fading && ! residue)
         {
-            // Al empezar o tras una pausa se engancha rapido: la primera palabra ya sale a su nivel.
-            // Dentro de la frase sube despacio, para respetar la dinamica.
-            const float slow = s.smoothMs * 0.0025f; // 220 ms -> 0.55 s
+            // Nivela palabra por palabra. Las colas y los restos no llegan aqui (fading / residue),
+            // asi que subir rapido no los levanta. Al empezar o tras una pausa, aun con Suavizado
+            // alto, la primera palabra se engancha enseguida.
+            const float slow = s.smoothMs * 0.00025f; // 220 ms -> 55 ms
             const float tau = acquireHops > 0 ? juce::jmin (kAcquireTau, slow) : slow;
             rideDb += (wanted - rideDb) * (1.0f - std::exp (-hopSec / tau));
         }
         if (acquireHops > 0) --acquireHops;
     }
-    else if (++silentHops * hopSec > 1.2f && rideDb > 0.0f)
+    else if (++silentHops * hopSec > 0.35f && rideDb > 0.0f)
     {
-        // Pausa larga: se quita el realce para no levantar el ruido de fondo
+        // Pausa: se quita el realce para no levantar el ruido de fondo
         if (! resting) phraseGainDb = rideDb;
         resting = true;
         acquireHops = kAcquireHops;
