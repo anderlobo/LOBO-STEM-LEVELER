@@ -10,7 +10,10 @@ class StemLevelerAudioProcessor : public juce::AudioProcessor
 public:
     static constexpr int kHistorySize = 240;
     static constexpr int kLookaheadMs = 80;
-    static constexpr int kAutoWinLen = 1024;
+    static constexpr int kPitchWinLen = 512;          // ventana de tono, sobre señal reducida a ~11 kHz
+    static constexpr float kCeilingDb = -1.0f;        // la ganancia nunca lleva el pico por encima de esto
+    static constexpr float kAutoPeakTargetDb = -6.0f; // objetivo de Auto para voz (Peak)
+    static constexpr float kAutoRmsTargetDb = -18.0f; // objetivo de Auto para el resto (RMS)
 
     StemLevelerAudioProcessor();
     ~StemLevelerAudioProcessor() override = default;
@@ -23,6 +26,7 @@ public:
    #endif
 
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    void processBlockBypassed (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override;
@@ -43,8 +47,12 @@ public:
     void getStateInformation (juce::MemoryBlock& destData) override;
     void setStateInformation (const void* data, int sizeInBytes) override;
 
-    void restoreAutoFactoryDefaults();
-    void resetMeters();
+    void restoreAutoFactoryDefaults(); // valores de fabrica + vuelve a analizar el stem
+    void resetMeters();                // solo medidores: no toca el audio ni la deteccion
+    void requestReanalysis();
+
+    // Objetivo que se esta usando de verdad (en Auto depende del tipo de stem)
+    float getEffectiveTargetDb() const;
 
     juce::AudioProcessorValueTreeState apvts;
 
@@ -70,80 +78,99 @@ public:
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
 
 private:
-    double currentSampleRate = 44100.0;
-    int lookaheadSamples = 3528;
+    void processInternal (juce::AudioBuffer<float>&, bool hostBypassed);
 
+    // --- Parametros (punteros cacheados: nada de busquedas por texto en el hilo de audio)
+    std::atomic<float>* pMode = nullptr;
+    std::atomic<float>* pTarget = nullptr;
+    std::atomic<float>* pSmooth = nullptr;
+    std::atomic<float>* pFloor = nullptr;
+    std::atomic<float>* pRange = nullptr;
+    std::atomic<float>* pTrim = nullptr;
+    std::atomic<float>* pBypassAb = nullptr;
+
+    double currentSampleRate = 44100.0;
+
+    // --- Retardo: el lookahead mide exactamente kLookHops tramos
+    static constexpr int kLookHops = 32;
+    static constexpr int kSmoothHops = kLookHops - 1; // media de la ganancia; cabe entera en el lookahead
+    static constexpr int kRing = 256;                 // potencia de 2
+    int hopSamples = 110;
+    int lookaheadSamples = 3520;
     juce::AudioBuffer<float> delayBuffer;
     int delayWritePos = 0;
 
-    // Sliding envelope state (10ms hop frames)
-    int hopSamples = 441;
-    int hopCounter = 0;
-    float hopPeakAccum = 0.0f;
-    double hopSqAccum = 0.0;
-    int hopCount = 0;
+    // --- Medicion por tramos (2.5 ms)
+    int hopPos = 0;
+    int hopIdx = 0; // tramos completados, modulo kRing
+    float hopPeak = 0.0f;
+    double hopSq = 0.0;
+    std::array<float, kRing> ringPeak {};
+    std::array<double, kRing> ringSq {};
+    std::array<float, kRing> ringGain {};
 
-    static constexpr int kEnvRingSize = 128;
-    std::array<float, kEnvRingSize> envPeakRing {};
-    std::array<float, kEnvRingSize> envRmsRing {};
-    int envWriteIdx = 0;
-
-    float heldGainDb = 0.0f;
-    int silenceHoldSamples = 0;
+    // --- Ganancia
+    float rideDb = 0.0f;       // decision antes de suavizar
+    float phraseGainDb = 0.0f; // ganancia de la ultima frase, para recuperarla tras una pausa
+    bool resting = false;
+    int silentHops = 0;
+    float refLevelDb = -120.0f;
     float smoothedGainDb = 0.0f;
-    float bypassCrossfade = 0.0f; // 0 = processed, 1 = original
+    float gainNow = 1.0f;
+    float gainStep = 0.0f;
+    float bypassCrossfade = 0.0f; // 0 = procesado, 1 = original
 
-    // Visual & metering accumulators
+    struct Settings { bool usePeak; float target, smoothMs, floorDb, range, trim; };
+    void finishHop (const Settings&);
+    float ringRmsDb (int hopsAgo, int count) const;
+
+    // --- Medidores
+    std::atomic<bool> meterResetPending { false };
+    void clearMeterState();
+    void clearMeterDisplay();
+
     int histHopSamples = 1102;
     int histHopCounter = 0;
     float histOrigAcc = 0.0f;
     float histProcAcc = 0.0f;
-    float histGainAcc = 0.0f;
 
+    int statBlockSamples = 1764;
+    int statBlockPos = 0;
+    double statBlockOrig = 0.0;
+    double statBlockProc = 0.0;
     float statsOrigPeak = 0.0f;
-    double statsOrigSqSum = 0.0;
-    int64_t statsOrigActiveCount = 0;
-
     float statsProcPeak = 0.0f;
+    double statsOrigSqSum = 0.0;
     double statsProcSqSum = 0.0;
-    int64_t statsProcActiveCount = 0;
-
+    int64_t statsBlocks = 0;
     float statsMinGain = 0.0f;
     float statsMaxGain = 0.0f;
     bool hasGainStats = false;
 
-    // Real-time stem auto-detection state (zero allocations in audio thread)
-    float alphaLow = 0.02f;
-    float alphaMid = 0.4f;
-    float lpLowState = 0.0f;
-    float lpMidState = 0.0f;
+    // --- Deteccion del tipo de stem: analiza, decide una vez y queda fijada
+    static constexpr int kFramesToLock = 300; // 3 s de audio activo
+    std::atomic<bool> reanalysisPending { false };
+    void clearDetector();
+    void detectorPush (float mono);
+    void detectorFrame();
+    int classifyStem() const;
 
-    double detLowEnergy = 0.0;
-    double detMidEnergy = 0.0;
-    double detHighEnergy = 0.0;
-    int detHopCounter = 0;
-    float detHopSq = 0.0f;
-    float detHopLowSq = 0.0f;
-    float detHopHighSq = 0.0f;
-    float detHopMidSq = 0.0f;
+    float alphaLow = 0.02f, alphaMid = 0.4f;
+    float lpLowState = 0.0f, lpMidState = 0.0f;
+    int detFrameSamples = 441;
+    int detPos = 0;
+    double detSqLow = 0.0, detSqMid = 0.0, detSqHigh = 0.0, detSqAll = 0.0;
+    int detActive = 0, detLowFrames = 0, detMidFrames = 0, detHighFrames = 0;
+    int detRises = 0, detFalls = 0, detFlat = 0, detSharp = 0;
+    int detFrameCount = 0;
+    std::array<float, 4> detDbHist { -120.0f, -120.0f, -120.0f, -120.0f };
+    int detPitchChecks = 0, detPitchHits = 0;
+    int decimFactor = 4, decimCount = 0;
+    float decimAcc = 0.0f;
+    std::array<float, kPitchWinLen> pitchRing {};
+    int pitchWrite = 0;
+    int pitchFilled = 0;
 
-    int detActiveFrames = 0;
-    int detSustainedFrames = 0;
-    int detCurrentRun = 0;
-    int detImpulseCount = 0;
-    float detPrevRmsDb = -120.0f;
-    int detPostSpikeCountdown = 0;
-    float detSpikePeakDb = -120.0f;
-    float detPostMinDb = 0.0f;
-
-    std::array<float, kAutoWinLen> autoRing {};
-    int autoRingWrite = 0;
-    bool autoRingFilled = false;
-    int detVoicedHits = 0;
-    int detVoicedChecks = 0;
-    int detTotalHopsAnalyzed = 0;
-
-    void evaluateStemCategory();
     static float ampToDb (float amp);
     static float dbToAmp (float db);
 

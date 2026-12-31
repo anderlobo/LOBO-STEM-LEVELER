@@ -24,7 +24,7 @@ juce_add_plugin(StemLeveler
     PLUGIN_MANUFACTURER_CODE    Lmst
     PLUGIN_CODE                 Stlv
     FORMATS                     VST3 Standalone
-    PRODUCT_NAME                "Stem Leveler"
+    PRODUCT_NAME                "LOBO STEM LEVELER"
 )
 
 juce_generate_juce_header(StemLeveler)

@@ -2,6 +2,9 @@
 #include <algorithm>
 #include <cmath>
 
+// Punto medio en UTF-8 explicito: escrito directo en un literal aparece como dos caracteres raros
+static juce::String dotSep() { return juce::String::fromUTF8 ("  \xc2\xb7  "); }
+
 namespace Palette
 {
     const juce::Colour bgOuter      { 0xff060607 };
@@ -167,6 +170,10 @@ void StemLevelerAudioProcessorEditor::updateButtonStyles()
         b.setColour (juce::TextButton::textColourOffId, active ? activeTxt : Palette::textMuted);
     };
 
+    // En Auto el objetivo lo pone el tipo de stem; el slider actua en Peak y RMS
+    targetSlider.setEnabled (modeVal != 0);
+    targetSlider.setAlpha (modeVal != 0 ? 1.0f : 0.35f);
+
     styleToggle (autoBtn,   modeVal == 0, juce::Colour (0xff064e3b), Palette::emerald);
     styleToggle (peakBtn,   modeVal == 1, juce::Colour (0xff164e63), Palette::cyanLight);
     styleToggle (rmsBtn,    modeVal == 2, juce::Colour (0xff164e63), Palette::cyanLight);
@@ -282,11 +289,11 @@ void StemLevelerAudioProcessorEditor::paint (juce::Graphics& g)
 
     g.setColour (Palette::textMain);
     g.setFont (juce::Font (juce::FontOptions (15.0f).withStyle ("Bold")));
-    g.drawText ("STEM LEVELER", header.getX(), header.getY() + 2, 180, 20, juce::Justification::left);
+    g.drawText ("LOBO STEM LEVELER", header.getX(), header.getY() + 2, 320, 20, juce::Justification::left);
 
     g.setColour (Palette::textMuted);
     g.setFont (juce::Font (juce::FontOptions (11.0f)));
-    g.drawText ("Gain Staging Transparente  ·  Peak & RMS (PDC Lookahead)", header.getX(), header.getY() + 22, 340, 16, juce::Justification::left);
+    g.drawText ("Gain Staging Transparente" + dotSep() + "Peak & RMS (PDC Lookahead)", header.getX(), header.getY() + 22, 340, 16, juce::Justification::left);
 
     // Detected badge
     const int cat = audioProcessor.detectedCategory.load();
@@ -310,7 +317,7 @@ void StemLevelerAudioProcessorEditor::paint (juce::Graphics& g)
 
         g.setColour (Palette::textMain);
         g.setFont (juce::Font (juce::FontOptions (11.0f).withStyle ("Bold")));
-        g.drawText (catLabel + "  ·  " + catRec, badgeRect.reduced (22, 0).toNearestInt(), juce::Justification::centredLeft);
+        g.drawText (catLabel + dotSep() + catRec, badgeRect.reduced (22, 0).toNearestInt(), juce::Justification::centredLeft);
     }
 
     auto drawRaisedPanel = [&g] (juce::Rectangle<int> bounds)
@@ -345,7 +352,7 @@ void StemLevelerAudioProcessorEditor::paint (juce::Graphics& g)
         g.setColour (Palette::amber);
         g.drawText ("Curva Gain Ride", displayBounds.getX() + 150, displayBounds.getY() + 5, 130, 16, juce::Justification::left);
 
-        const float targetDb  = audioProcessor.apvts.getRawParameterValue ("targetDb")->load();
+        const float targetDb  = audioProcessor.getEffectiveTargetDb();
         const float maxRange  = audioProcessor.apvts.getRawParameterValue ("maxRangeDb")->load();
         const bool isPeakMode = (audioProcessor.activeEffectiveMode.load() == 0);
         const bool isBypassed = (audioProcessor.apvts.getRawParameterValue ("bypassAb")->load() > 0.5f);
@@ -452,7 +459,7 @@ void StemLevelerAudioProcessorEditor::paint (juce::Graphics& g)
             g.fillRect (std::min (levelBar.getRight() - 2.0f, hx), levelBar.getY(), 2.0f, levelBar.getHeight());
         }
 
-        const float targetDb = audioProcessor.apvts.getRawParameterValue ("targetDb")->load();
+        const float targetDb = audioProcessor.getEffectiveTargetDb();
         const float tx = levelBar.getX() + dbToNorm (targetDb) * levelBar.getWidth();
         g.setColour (Palette::amber);
         g.drawLine (tx, levelBar.getY() - 2.0f, tx, levelBar.getBottom() + 2.0f, 1.5f);
@@ -552,7 +559,7 @@ void StemLevelerAudioProcessorEditor::paint (juce::Graphics& g)
 
         ctrlInner.removeFromTop (10);
 
-        const float targetDb  = audioProcessor.apvts.getRawParameterValue ("targetDb")->load();
+        const float targetDb  = audioProcessor.getEffectiveTargetDb();
         const float smoothMs  = audioProcessor.apvts.getRawParameterValue ("smoothMs")->load();
         const float floorDb   = audioProcessor.apvts.getRawParameterValue ("floorDb")->load();
         const float maxRange  = audioProcessor.apvts.getRawParameterValue ("maxRangeDb")->load();
@@ -611,7 +618,7 @@ void StemLevelerAudioProcessorEditor::paint (juce::Graphics& g)
         auto mPad = modal.toNearestInt().reduced (22, 18);
         g.setFont (juce::Font (juce::FontOptions (15.0f).withStyle ("Bold")));
         g.setColour (Palette::textMain);
-        g.drawText ("STEM LEVELER  ·  VST3", mPad.removeFromTop (22), juce::Justification::left);
+        g.drawText ("LOBO STEM LEVELER" + dotSep() + "VST3", mPad.removeFromTop (22), juce::Justification::left);
 
         g.setFont (juce::Font (juce::FontOptions (11.5f)));
         g.setColour (Palette::textMuted);
@@ -632,10 +639,10 @@ void StemLevelerAudioProcessorEditor::paint (juce::Graphics& g)
 
         g.setFont (juce::Font (juce::FontOptions (13.5f).withStyle ("Bold")));
         g.setColour (Palette::textMain);
-        g.drawText ("Anderson -EL LOBO- Alvarez", cPad.removeFromTop (20), juce::Justification::left);
+        g.drawText ("Creado por Anderson El Lobo Alvarez", cPad.removeFromTop (20), juce::Justification::left);
 
         g.setFont (juce::Font (juce::FontOptions (12.0f).withStyle ("Bold")));
         g.setColour (Palette::cyanLight);
-        g.drawText ("LM Studio  ·  Todos los derechos reservados.", cPad.removeFromTop (18), juce::Justification::left);
+        g.drawText ("LM Studio" + dotSep() + "Todos los derechos reservados.", cPad.removeFromTop (18), juce::Justification::left);
     }
 }
