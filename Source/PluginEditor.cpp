@@ -301,6 +301,31 @@ WaveView::Edge WaveView::edgeNear (juce::Point<float> p) const
     return best;
 }
 
+juce::Point<float> WaveView::fadeHandle (const leveler::Edit& e, bool in) const
+{
+    const float a = xOf (e.start) + 7.0f, b = xOf (e.end) - 7.0f;
+    const float x = xOf (in ? e.start + e.fadeIn : e.end - e.fadeOut);
+    return { juce::jlimit (a, juce::jmax (a, b), x), static_cast<float> (lane (1).getY()) + 8.0f };
+}
+
+WaveView::Fade WaveView::fadeNear (juce::Point<float> p) const
+{
+    Fade best;
+    float dist = 8.0f;
+    if (! hasAudio()) return best;
+    for (const auto& e : shown)
+    {
+        if (xOf (e.end) - xOf (e.start) < 28.0f) continue; // muy estrecha: primero acercar
+        // Si los dos puntos coinciden se toma el del fade mas largo, que es el que se puede mover
+        for (const bool in : { e.fadeIn >= e.fadeOut, e.fadeIn < e.fadeOut })
+        {
+            const float d = p.getDistanceFrom (fadeHandle (e, in));
+            if (d < dist) { dist = d; best = { true, in, e }; }
+        }
+    }
+    return best;
+}
+
 WaveView::Range WaveView::rangeForLine (double t) const
 {
     if (selection.valid() && t >= selection.start && t <= selection.end) return selection;
@@ -322,6 +347,11 @@ bool WaveView::selectionDb (float& db) const
 {
     const auto r = selection;
     db = 0.0f;
+    if (const auto* whole = leveler::findEdit (shown, r.start, r.end))
+    {
+        db = whole->db;
+        return true;
+    }
     double covered = 0.0;
     bool first = true;
     for (const auto& e : shown)
@@ -329,6 +359,7 @@ bool WaveView::selectionDb (float& db) const
         const double a = juce::jmax (e.start, r.start), b = juce::jmin (e.end, r.end);
         if (b - a < 1.0e-6) continue;
         if (! first && std::abs (e.db - db) > 0.001f) return false;
+        if ((e.fadeIn > 0.0 && r.start < e.start + e.fadeIn) || (e.fadeOut > 0.0 && r.end > e.end - e.fadeOut)) return false;
         db = e.db;
         first = false;
         covered += b - a;
@@ -339,13 +370,14 @@ bool WaveView::selectionDb (float& db) const
 void WaveView::setSelectionDb (float db)
 {
     if (! selection.valid()) return;
-    proc.setEdits (leveler::changeRange (proc.getEdits(), selection.start, selection.end, [db] (float) { return db; }));
+    proc.setEdits (leveler::setRange (proc.getEdits(), selection.start, selection.end, db));
     editsChanged();
 }
 
 void WaveView::mouseMove (const juce::MouseEvent& e)
 {
     if (! hasAudio())               setMouseCursor (juce::MouseCursor::NormalCursor);
+    else if (fadeNear (e.position).found) setMouseCursor (juce::MouseCursor::PointingHandCursor);
     else if (nearLine (e.position)) setMouseCursor (juce::MouseCursor::UpDownResizeCursor);
     else if (edgeNear (e.position).found) setMouseCursor (juce::MouseCursor::LeftRightResizeCursor);
     else                            setMouseCursor (juce::MouseCursor::IBeamCursor);
@@ -363,6 +395,13 @@ void WaveView::mouseDown (const juce::MouseEvent& e)
     lastY = e.position.y;
     dragDb = 0.0f;
 
+    fade = fadeNear (e.position);
+    if (fade.found)
+    {
+        drag = Drag::fade;
+        select ({ fade.edit.start, fade.edit.end });
+        return;
+    }
     if (nearLine (e.position))
     {
         target = rangeForLine (anchor);
@@ -399,16 +438,39 @@ void WaveView::mouseDrag (const juce::MouseEvent& e)
         else              r.end   = juce::jlimit (juce::jmin (d, edge.other + leveler::kMinEdit), d, t);
 
         // Si lo marcado es justo una correccion, se mueve el borde de la correccion
-        const leveler::Edit* hit = nullptr;
-        for (const auto& x : beforeDrag)
-            if (std::abs (x.start - edge.range.start) < 1.0e-6 && std::abs (x.end - edge.range.end) < 1.0e-6) hit = &x;
-        if (hit != nullptr)
+        if (const auto* hit = leveler::findEdit (beforeDrag, edge.range.start, edge.range.end))
         {
-            const float db = hit->db;
-            shown = leveler::changeRange (beforeDrag, edge.range.start, edge.range.end, [] (float) { return 0.0f; });
-            shown = leveler::changeRange (shown, r.start, r.end, [db] (float) { return db; });
+            auto moving = *hit; // con sus fades
+            moving.start = r.start;
+            moving.end = r.end;
+            shown = leveler::placeEdit (leveler::clearRange (beforeDrag, edge.range.start, edge.range.end), moving);
         }
         select (r);
+    }
+    else if (drag == Drag::fade)
+    {
+        // El punto sigue al mouse. Un lado nunca invade el fade del otro
+        auto x = fade.edit;
+        const double length = x.end - x.start;
+        const double grab = timeAt (e.mouseDownPosition.x) - timeAt (fadeHandle (fade.edit, fade.isIn).x);
+        const double raw = fade.isIn ? t - grab - x.start : x.end - (t - grab);
+        double size = juce::jlimit (0.0, length - (fade.isIn ? x.fadeOut : x.fadeIn), raw);
+        if (xOf (x.start + size) - xOf (x.start) < 7.5f) size = 0.0; // pegado al borde: recto
+        if (xOf (x.start + length - (fade.isIn ? x.fadeOut : x.fadeIn)) - xOf (x.start + size) < 7.5f)
+            size = length - (fade.isIn ? x.fadeOut : x.fadeIn);      // pegado al otro lado: completo
+        if (fade.isIn)
+        {
+            x.fadeIn = size;
+            x.from = size > 0.0 ? leveler::neighbourDb (beforeDrag, fade.edit, true) : 0.0f;
+        }
+        else
+        {
+            x.fadeOut = size;
+            x.to = size > 0.0 ? leveler::neighbourDb (beforeDrag, fade.edit, false) : 0.0f;
+        }
+        shown = leveler::placeEdit (beforeDrag, x);
+        repaint();
+        if (onChange) onChange();
     }
     else if (drag == Drag::line)
     {
@@ -416,7 +478,7 @@ void WaveView::mouseDrag (const juce::MouseEvent& e)
         dragDb += (lastY - e.position.y) / gainScale() * (e.mods.isShiftDown() ? 0.1f : 1.0f);
         lastY = e.position.y;
         const float d = std::round (dragDb * 10.0f) / 10.0f;
-        shown = leveler::changeRange (beforeDrag, target.start, target.end, [d] (float db) { return db + d; });
+        shown = leveler::shiftRange (beforeDrag, target.start, target.end, d);
         repaint();
         if (onChange) onChange();
     }
@@ -438,7 +500,7 @@ void WaveView::mouseUp (const juce::MouseEvent& e)
         }
         return;
     }
-    if (was == Drag::line || was == Drag::edge)
+    if (was == Drag::line || was == Drag::edge || was == Drag::fade)
     {
         proc.setEdits (shown); // todo el arrastre es un solo paso de deshacer
         editsChanged();
@@ -452,7 +514,7 @@ void WaveView::mouseDoubleClick (const juce::MouseEvent& e)
     for (const auto& x : proc.getEdits())
         if (t >= x.start && t <= x.end)
         {
-            proc.setEdits (leveler::changeRange (proc.getEdits(), x.start, x.end, [] (float) { return 0.0f; }));
+            proc.setEdits (leveler::clearRange (proc.getEdits(), x.start, x.end));
             editsChanged();
             return;
         }
@@ -552,6 +614,21 @@ void WaveView::paintGain (juce::Graphics& g)
         g.strokePath (*p, juce::PathStrokeType (p == &autoPath ? 1.7f : 2.2f));
     }
 
+    // Puntos de fade: uno por lado, arriba de cada correccion
+    for (const auto& e : shown)
+    {
+        if (xOf (e.end) - xOf (e.start) < 28.0f) continue;
+        for (const bool in : { true, false })
+        {
+            const auto c = fadeHandle (e, in);
+            const bool active = drag == Drag::fade && fade.isIn == in && fade.edit.start == e.start;
+            g.setColour (Palette::bgOuter);
+            g.fillEllipse (juce::Rectangle<float> (12.0f, 12.0f).withCentre (c));
+            g.setColour (active ? juce::Colours::white : Palette::edit);
+            g.fillEllipse (juce::Rectangle<float> (9.0f, 9.0f).withCentre (c));
+        }
+    }
+
     // Marca de seleccion, en las dos ondas
     if (selection.valid())
     {
@@ -577,6 +654,17 @@ void WaveView::paintGain (juce::Graphics& g)
         g.setFont (font (13.0f, true));
         g.drawText (text, box, juce::Justification::centred);
     }
+    if (drag == Drag::fade && selection.valid())
+        if (const auto* e = leveler::findEdit (shown, selection.start, selection.end))
+        {
+            const double size = fade.isIn ? e->fadeIn : e->fadeOut;
+            auto box = juce::Rectangle<float> (104.0f, 22.0f).withCentre ({ fadeHandle (*e, fade.isIn).x, static_cast<float> (r.getBottom()) - 14.0f }).constrainedWithin (r.toFloat());
+            g.setColour (Palette::edit);
+            g.fillRoundedRectangle (box, 5.0f);
+            g.setColour (juce::Colours::white);
+            g.setFont (font (13.0f, true));
+            g.drawText (size > 0.0 ? "Fade " + juce::String (size, 3) + " s" : juce::String ("Recto"), box, juce::Justification::centred);
+        }
 }
 
 void WaveView::paint (juce::Graphics& g)
@@ -641,7 +729,7 @@ void DragPad::paint (juce::Graphics& g)
     g.drawFittedText (utf ("ARRASTRA A LA PLAYLIST"), t.removeFromTop (t.getHeight() / 2), juce::Justification::centredBottom, 1);
     g.setColour (Palette::textMuted);
     g.setFont (font (11.0f));
-    g.drawFittedText (ready ? utf ("WAV nivelado, listo") : (proc.isBusy() ? utf ("Nivelando...") : utf ("Carga un stem primero")),
+    g.drawFittedText (ready ? utf ("WAV nivelado, listo") : (proc.isBusy() || proc.getView().source != nullptr ? utf ("Nivelando...") : utf ("Carga un stem primero")),
                       t, juce::Justification::centredTop, 1);
 }
 
@@ -795,7 +883,7 @@ StemLevelerAudioProcessorEditor::StemLevelerAudioProcessorEditor (StemLevelerAud
         helpWindow.setOn (on);
     };
 
-    waves.setTooltip (utf ("Arriba el original, abajo el nivelado. Clic: saltar a ese punto. Arrastra sobre la onda para marcar una parte exacta; arrastra la l\xc3\xadnea naranja para subirla o bajarla (con May\xc3\xbas, m\xc3\xa1s fino). Los bordes se ajustan arrastr\xc3\xa1ndolos. Rueda: zoom. May\xc3\xbas + rueda: desplazar."));
+    waves.setTooltip (utf ("Arriba el original, abajo el nivelado. Clic: saltar a ese punto. Arrastra sobre la onda para marcar una parte exacta; arrastra la l\xc3\xadnea naranja para subirla o bajarla (con May\xc3\xbas, m\xc3\xa1s fino). Los bordes se ajustan arrastr\xc3\xa1ndolos, y los puntos rosas de arriba hacen el fade de cada lado. Rueda: zoom. May\xc3\xbas + rueda: desplazar."));
     undoBtn.setTooltip (utf ("Deshacer la \xc3\xbaltima correcci\xc3\xb3n (Ctrl+Z)."));
     redoBtn.setTooltip (utf ("Rehacer la correcci\xc3\xb3n deshecha (Ctrl+Y)."));
     clearBtn.setTooltip (utf ("Quita todas las correcciones hechas a mano y deja solo lo autom\xc3\xa1tico. Se puede deshacer."));

@@ -144,7 +144,9 @@ juce::String StemLevelerAudioProcessor::editsToText (const leveler::Edits& list)
 {
     juce::String s;
     for (const auto& e : list)
-        s << juce::String (e.start, 6) << ' ' << juce::String (e.end, 6) << ' ' << juce::String (e.db, 1) << ';';
+        s << juce::String (e.start, 6) << ' ' << juce::String (e.end, 6) << ' ' << juce::String (e.db, 4) << ' '
+          << juce::String (e.fadeIn, 6) << ' ' << juce::String (e.fadeOut, 6) << ' '
+          << juce::String (e.from, 4) << ' ' << juce::String (e.to, 4) << ';';
     return s;
 }
 
@@ -154,11 +156,23 @@ leveler::Edits StemLevelerAudioProcessor::editsFromText (const juce::String& tex
     for (const auto& item : juce::StringArray::fromTokens (text, ";", ""))
     {
         const auto v = juce::StringArray::fromTokens (item, " ", "");
-        if (v.size() != 3) continue;
-        const double a = v[0].getDoubleValue(), b = v[1].getDoubleValue();
-        const float db = v[2].getFloatValue();
-        if (std::isfinite (a) && std::isfinite (b) && std::isfinite (db) && a >= 0.0 && b > a)
-            list = leveler::changeRange (list, a, b, [db] (float) { return db; });
+        if (v.size() != 3 && v.size() != 7) continue; // 3: proyectos de antes de los fades
+        leveler::Edit e;
+        e.start = v[0].getDoubleValue();
+        e.end = v[1].getDoubleValue();
+        e.db = v[2].getFloatValue();
+        if (v.size() == 7)
+        {
+            e.fadeIn = v[3].getDoubleValue();
+            e.fadeOut = v[4].getDoubleValue();
+            e.from = v[5].getFloatValue();
+            e.to = v[6].getFloatValue();
+        }
+        const auto okDb = [] (float d) { return std::isfinite (d) && std::abs (d) <= leveler::kMaxEditDb; };
+        if (std::isfinite (e.start) && std::isfinite (e.end) && e.start >= 0.0 && e.end > e.start
+            && std::isfinite (e.fadeIn) && std::isfinite (e.fadeOut) && e.fadeIn >= 0.0 && e.fadeOut >= 0.0
+            && okDb (e.db) && okDb (e.from) && okDb (e.to))
+            list = leveler::placeEdit (list, e);
     }
     return list;
 }

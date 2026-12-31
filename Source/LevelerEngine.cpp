@@ -174,53 +174,198 @@ namespace
     }
 }
 
-Edits changeRange (const Edits& in, double start, double end, const std::function<float (float)>& newDb)
+namespace
+{
+    constexpr double kSame = 1.0e-6;
+
+    bool isNothing (const Edit& e)
+    {
+        return std::abs (e.db) < 0.05f && (e.fadeIn <= 0.0 || std::abs (e.from) < 0.05f)
+                                       && (e.fadeOut <= 0.0 || std::abs (e.to) < 0.05f);
+    }
+
+    // El trozo [a, b] de una correccion, con la misma forma exacta que tenia ahi
+    Edit slice (const Edit& e, double a, double b)
+    {
+        Edit s = e;
+        s.start = juce::jmax (a, e.start);
+        s.end = juce::jmin (b, e.end);
+        const double inEnd = e.start + e.fadeIn, outStart = e.end - e.fadeOut;
+        const float va = e.valueAt (s.start), vb = e.valueAt (s.end);
+
+        if (s.end <= inEnd + kSame && e.fadeIn > 0.0)            // todo dentro del fade de entrada
+        {
+            s.from = va; s.db = vb; s.fadeIn = s.end - s.start; s.fadeOut = 0.0; s.to = 0.0f;
+        }
+        else if (s.start >= outStart - kSame && e.fadeOut > 0.0) // todo dentro del de salida
+        {
+            s.db = va; s.to = vb; s.fadeOut = s.end - s.start; s.fadeIn = 0.0; s.from = 0.0f;
+        }
+        else
+        {
+            s.fadeIn = juce::jmax (0.0, inEnd - s.start);
+            s.from = s.fadeIn > 0.0 ? va : 0.0f;
+            s.fadeOut = juce::jmax (0.0, s.end - outStart);
+            s.to = s.fadeOut > 0.0 ? vb : 0.0f;
+        }
+        return s;
+    }
+
+    void append (Edits& out, const Edit& e)
+    {
+        if (e.end - e.start < kSame || isNothing (e)) return;
+        if (! out.empty())
+        {
+            auto& last = out.back();
+            if (std::abs (last.end - e.start) < kSame && last.fadeOut <= 0.0 && e.fadeIn <= 0.0 && std::abs (last.db - e.db) < 0.001f)
+            {
+                last.end = e.end; // dos trozos planos iguales y pegados son uno
+                last.fadeOut = e.fadeOut;
+                last.to = e.to;
+                return;
+            }
+        }
+        out.push_back (e);
+    }
+
+    float limitDb (float db) { return juce::jlimit (-kMaxEditDb, kMaxEditDb, db); }
+    float tenth (float db)   { return std::round (limitDb (db) * 10.0f) / 10.0f; }
+}
+
+float Edit::valueAt (double t) const
+{
+    if (fadeIn > 0.0 && t < start + fadeIn)
+        return from + (db - from) * static_cast<float> (juce::jlimit (0.0, 1.0, (t - start) / fadeIn));
+    if (fadeOut > 0.0 && t > end - fadeOut)
+        return to + (db - to) * static_cast<float> (juce::jlimit (0.0, 1.0, (end - t) / fadeOut));
+    return db;
+}
+
+const Edit* findEdit (const Edits& edits, double start, double end)
+{
+    for (const auto& e : edits)
+        if (std::abs (e.start - start) < kSame && std::abs (e.end - end) < kSame) return &e;
+    return nullptr;
+}
+
+Edits clearRange (const Edits& in, double start, double end)
 {
     Edits out;
-    const auto add = [&out] (double a, double b, float db)
-    {
-        if (b - a < 1.0e-6 || std::abs (db) < 0.05f) return;
-        if (! out.empty() && std::abs (out.back().end - a) < 1.0e-6 && std::abs (out.back().db - db) < 0.001f)
-            out.back().end = b;
-        else
-            out.push_back ({ a, b, db });
-    };
-    const auto changed = [&] (float db)
-    {
-        // Pasos exactos de 0.1 dB
-        return std::round (juce::jlimit (-kMaxEditDb, kMaxEditDb, newDb (db)) * 10.0f) / 10.0f;
-    };
-
-    for (const auto& e : in) // lo que queda antes
-        if (e.start < start) add (e.start, juce::jmin (e.end, start), e.db);
-
-    double at = start;
     for (const auto& e : in)
     {
-        const double a = juce::jmax (e.start, start), b = juce::jmin (e.end, end);
-        if (b <= a) continue;
-        add (at, a, changed (0.0f));
-        add (a, b, changed (e.db));
-        at = b;
+        if (e.end <= start + kSame || e.start >= end - kSame) { append (out, e); continue; }
+        if (e.start < start - kSame) append (out, slice (e, e.start, start));
+        if (e.end > end + kSame)     append (out, slice (e, end, e.end));
     }
-    add (at, end, changed (0.0f));
-
-    for (const auto& e : in) // lo que queda despues
-        if (e.end > end) add (juce::jmax (e.start, end), e.end, e.db);
     return out;
+}
+
+Edits placeEdit (const Edits& in, Edit e)
+{
+    // Los fades caben siempre dentro de la seccion
+    const double length = e.end - e.start, fades = e.fadeIn + e.fadeOut;
+    if (fades > length)
+    {
+        e.fadeIn *= length / fades;
+        e.fadeOut *= length / fades;
+    }
+    Edits out;
+    bool placed = false;
+    for (const auto& x : clearRange (in, e.start, e.end))
+    {
+        if (! placed && x.start >= e.start) { append (out, e); placed = true; }
+        append (out, x);
+    }
+    if (! placed) append (out, e);
+    return out;
+}
+
+Edits setRange (const Edits& in, double start, double end, float db)
+{
+    Edit e;
+    if (const auto* same = findEdit (in, start, end)) e = *same; // conserva sus fades
+    if (std::abs (db) < 0.05f) return clearRange (in, start, end);
+    e.start = start;
+    e.end = end;
+    e.db = tenth (db);
+    return placeEdit (in, e);
+}
+
+Edits shiftRange (const Edits& in, double start, double end, float addDb)
+{
+    // Una correccion entera: se mueve su nivel y los fades siguen saliendo de donde salian
+    if (const auto* same = findEdit (in, start, end))
+    {
+        Edit e = *same;
+        e.db = limitDb (e.db + addDb);
+        return placeEdit (in, e);
+    }
+
+    // Cualquier otra parte: se suma lo mismo a todo lo que haya dentro
+    Edits out;
+    double at = start;
+    bool done = false;
+    const auto flat = [&] (double a, double b) { Edit e; e.start = a; e.end = b; e.db = limitDb (addDb); append (out, e); };
+    const auto finish = [&] { if (! done) { if (end > at) flat (at, end); done = true; } };
+    for (const auto& e : in)
+    {
+        if (e.start >= end - kSame) finish();
+        if (e.end <= start + kSame || e.start >= end - kSame) { append (out, e); continue; }
+        if (e.start < start - kSame) append (out, slice (e, e.start, start));
+        auto mid = slice (e, start, end);
+        if (mid.start > at) flat (at, mid.start);
+        mid.db = limitDb (mid.db + addDb);
+        mid.from = limitDb (mid.from + addDb);
+        mid.to = limitDb (mid.to + addDb);
+        append (out, mid);
+        at = mid.end;
+        if (e.end > end + kSame)
+        {
+            finish();
+            append (out, slice (e, end, e.end));
+        }
+    }
+    finish();
+    return out;
+}
+
+float neighbourDb (const Edits& edits, const Edit& e, bool before)
+{
+    for (const auto& x : edits)
+    {
+        if (before && std::abs (x.end - e.start) < kSame) return x.valueAt (x.end);
+        if (! before && std::abs (x.start - e.end) < kSame) return x.valueAt (x.start);
+    }
+    return 0.0f;
 }
 
 float editAt (const Edits& edits, double t)
 {
-    const auto step = [] (double x) // 0 -> 1 alrededor del borde
+    // Paso de 0 a 1 en un borde. Si a los dos lados vale lo mismo no hace falta cruce
+    const auto step = [] (double x, bool continuous)
     {
+        if (continuous) return x >= 0.0 ? 1.0 : 0.0;
         const double u = juce::jlimit (0.0, 1.0, x / kEditRamp + 0.5);
         return u * u * (3.0 - 2.0 * u);
     };
+    const auto joins = [&edits] (size_t left) // frontera entre left y left + 1
+    {
+        const auto& a = edits[left];
+        const auto& b = edits[left + 1];
+        return std::abs (a.end - b.start) < kSame && std::abs (a.valueAt (a.end) - b.valueAt (b.start)) < 0.001f;
+    };
+
     double sum = 0.0;
-    for (const auto& e : edits)
-        if (t > e.start - kEditRamp && t < e.end + kEditRamp)
-            sum += e.db * (step (t - e.start) - step (t - e.end));
+    for (size_t i = 0; i < edits.size(); ++i)
+    {
+        const auto& e = edits[i];
+        if (t < e.start - kEditRamp || t > e.end + kEditRamp) continue;
+        const bool startsFromZero = e.fadeIn > 0.0 && std::abs (e.from) < 0.001f && (i == 0 || edits[i - 1].end < e.start - kSame);
+        const bool endsAtZero = e.fadeOut > 0.0 && std::abs (e.to) < 0.001f && (i + 1 == edits.size() || edits[i + 1].start > e.end + kSame);
+        const double w = step (t - e.start, startsFromZero || (i > 0 && joins (i - 1)))
+                       - step (t - e.end, endsAtZero || (i + 1 < edits.size() && joins (i)));
+        sum += w * e.valueAt (t);
+    }
     return static_cast<float> (sum);
 }
 

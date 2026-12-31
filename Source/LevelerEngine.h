@@ -14,22 +14,36 @@ namespace leveler
     enum Category { analysing = 0, voice = 1, drums = 2, bass = 3, instrument = 4 };
 
     // Correccion manual: dB que se suman a lo automatico entre dos instantes (segundos).
+    // Forma: sube de `from` a `db` durante fadeIn, se mantiene, y baja de `db` a `to` durante fadeOut.
     // La lista siempre esta ordenada y sin solapes
     struct Edit
     {
         double start = 0.0, end = 0.0;
         float db = 0.0f;
-        bool operator== (const Edit& o) const { return start == o.start && end == o.end && db == o.db; }
+        double fadeIn = 0.0, fadeOut = 0.0; // 0 = borde recto (solo el cruce minimo para que no haga clic)
+        float from = 0.0f, to = 0.0f;
+
+        float valueAt (double t) const; // t dentro de la correccion; fuera, el valor del extremo
+        bool operator== (const Edit& o) const
+        {
+            return start == o.start && end == o.end && db == o.db && fadeIn == o.fadeIn
+                && fadeOut == o.fadeOut && from == o.from && to == o.to;
+        }
     };
     using Edits = std::vector<Edit>;
 
-    constexpr double kEditRamp = 0.02;    // cada borde es un cruce de 20 ms centrado en el, para que no haga clic
+    constexpr double kEditRamp = 0.02;    // cruce minimo en un borde recto, centrado en el
     constexpr double kMinEdit = 0.03;     // seccion minima
     constexpr float kMaxEditDb = 24.0f;
 
-    // Cambia la correccion solo dentro de [start, end]; lo que hay fuera queda igual
-    Edits changeRange (const Edits&, double start, double end, const std::function<float (float)>& newDb);
-    float editAt (const Edits&, double seconds); // con los cruces de los bordes
+    // Todas cambian solo lo que hay dentro de su tramo; fuera queda exactamente igual
+    Edits clearRange (const Edits&, double start, double end);
+    Edits shiftRange (const Edits&, double start, double end, float addDb);
+    Edits setRange (const Edits&, double start, double end, float db);
+    Edits placeEdit (const Edits&, Edit);                            // reemplaza lo que hubiera debajo
+    const Edit* findEdit (const Edits&, double start, double end);   // la correccion con justo esos bordes
+    float neighbourDb (const Edits&, const Edit&, bool before);      // valor pegado a ese borde, 0 si no hay
+    float editAt (const Edits&, double seconds);
 
     struct Settings
     {

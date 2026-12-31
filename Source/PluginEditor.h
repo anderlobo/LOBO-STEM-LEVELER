@@ -27,6 +27,7 @@ private:
 // Las dos ondas con la misma escala, zoom, y la linea de ganancia que se puede corregir a mano:
 //   clic = saltar ahi  |  arrastrar en la onda = marcar una parte exacta
 //   arrastrar la linea = subir o bajar lo marcado (o la frase entera)  |  arrastrar un borde = ajustarlo
+//   arrastrar un punto de arriba = fade de ese lado
 class WaveView : public juce::Component, public juce::SettableTooltipClient, private juce::ScrollBar::Listener
 {
 public:
@@ -60,9 +61,11 @@ public:
     float xOf (double seconds) const;
     double timeAt (float x) const;
     float lineYAt (double seconds) const; // altura de la linea de ganancia
+    juce::Point<float> fadeHandle (const leveler::Edit&, bool in) const;
 
 private:
-    enum class Drag { none, pending, select, line, edge };
+    enum class Drag { none, pending, select, line, edge, fade };
+    struct Fade { bool found = false, isIn = false; leveler::Edit edit; };
     struct Edge { bool found = false, isStart = false, ofSelection = false; Range range; double other = 0.0; };
 
     void scrollBarMoved (juce::ScrollBar*, double) override;
@@ -73,6 +76,7 @@ private:
     float requestedDb (double seconds) const;
     bool nearLine (juce::Point<float>) const;
     Edge edgeNear (juce::Point<float>) const;
+    Fade fadeNear (juce::Point<float>) const;
     Range rangeForLine (double seconds) const;
     float gainScale() const { return static_cast<float> (lane (1).getHeight()) * 0.47f / 34.0f; }
     void paintLane (juce::Graphics&, int index, const juce::AudioBuffer<float>&, const std::vector<float>&,
@@ -88,6 +92,7 @@ private:
     leveler::Edits beforeDrag;
     Range selection, target;
     Edge edge;
+    Fade fade;
     Drag drag = Drag::none;
     double anchor = 0.0;
     float dragDb = 0.0f, lastY = 0.0f;
