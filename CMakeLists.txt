@@ -30,6 +30,7 @@ juce_add_plugin(StemLeveler
 juce_generate_juce_header(StemLeveler)
 
 target_sources(StemLeveler PRIVATE
+    Source/LevelerEngine.cpp
     Source/PluginProcessor.cpp
     Source/PluginEditor.cpp
 )

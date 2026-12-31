@@ -1,155 +1,313 @@
 #include "PluginEditor.h"
-#include <algorithm>
 #include <cmath>
-
-// Punto medio en UTF-8 explicito: escrito directo en un literal aparece como dos caracteres raros
-static juce::String dotSep() { return juce::String::fromUTF8 ("  \xc2\xb7  "); }
 
 namespace Palette
 {
-    const juce::Colour bgOuter      { 0xff060607 };
-    const juce::Colour bgChassis    { 0xff0c0c0e };
-    const juce::Colour bgPanel      { 0xff111114 };
-    const juce::Colour bgWell       { 0xff080809 };
-    const juce::Colour borderDark   { 0xff242429 };
-    const juce::Colour highlightTop { 0x12ffffff };
-    const juce::Colour cyanDark     { 0xff0891b2 };
-    const juce::Colour cyanLight    { 0xff22d3ee };
-    const juce::Colour amber        { 0xfff59e0b };
-    const juce::Colour emerald      { 0xff10b981 };
-    const juce::Colour redClip      { 0xffef4444 };
-    const juce::Colour textMain     { 0xfff4f4f5 };
-    const juce::Colour textMuted    { 0xffa1a1aa };
+    const juce::Colour bgOuter    { 0xff060607 };
+    const juce::Colour bgChassis  { 0xff0c0c0e };
+    const juce::Colour bgPanel    { 0xff111114 };
+    const juce::Colour bgWell     { 0xff080809 };
+    const juce::Colour border     { 0xff242429 };
+    const juce::Colour cyanDark   { 0xff0891b2 };
+    const juce::Colour cyanLight  { 0xff22d3ee };
+    const juce::Colour amber      { 0xfff59e0b };
+    const juce::Colour emerald    { 0xff10b981 };
+    const juce::Colour red        { 0xffef4444 };
+    const juce::Colour textMain   { 0xfff4f4f5 };
+    const juce::Colour textMuted  { 0xffa1a1aa };
+    const juce::Colour waveGrey   { 0xff94a3b8 };
+}
+
+namespace
+{
+    // Los acentos van con codigos UTF-8 explicitos: asi salen bien con cualquier compilador
+    juce::String utf (const char* s) { return juce::String::fromUTF8 (s); }
+    juce::String dotSep() { return utf ("  \xc2\xb7  "); }
+    juce::Font font (float size, bool bold = false)
+    {
+        auto o = juce::FontOptions (size);
+        return juce::Font (bold ? o.withStyle ("Bold") : o);
+    }
+    juce::String dbText (float db)
+    {
+        if (db <= -115.0f) return "-inf";
+        return juce::String (db > 0.04f ? "+" : "") + juce::String (db, 1);
+    }
+    juce::String timeText (double s)
+    {
+        const int t = static_cast<int> (s);
+        return juce::String (t / 60) + ":" + juce::String (t % 60).paddedLeft ('0', 2);
+    }
+    void panel (juce::Graphics& g, juce::Rectangle<int> r, juce::Colour fill = Palette::bgPanel)
+    {
+        g.setColour (fill);
+        g.fillRoundedRectangle (r.toFloat(), 9.0f);
+        g.setColour (Palette::border);
+        g.drawRoundedRectangle (r.toFloat().reduced (0.5f), 9.0f, 1.0f);
+    }
+    const char* const kParamIds[] = { "targetDb", "smoothMs", "floorDb", "maxRangeDb", "trimDb" };
 }
 
 void StemLevelerLookAndFeel::drawLinearSlider (juce::Graphics& g, int x, int y, int width, int height,
-                                               float sliderPos, float, float,
-                                               const juce::Slider::SliderStyle, juce::Slider& slider)
+                                               float pos, float, float, const juce::Slider::SliderStyle, juce::Slider& s)
 {
-    const float trackY = static_cast<float> (y) + static_cast<float> (height) * 0.5f - 2.0f;
-    const float trackW = static_cast<float> (width);
-    const juce::Rectangle<float> track (static_cast<float> (x), trackY, trackW, 4.0f);
-
-    g.setColour (Palette::bgOuter);
-    g.fillRoundedRectangle (track, 2.0f);
-
-    const bool isAmber = (slider.getName() == "maxRange" || slider.getName() == "trim");
-    const juce::Colour fillCol = isAmber ? Palette::amber : Palette::cyanDark;
-
-    const float fillW = juce::jlimit (0.0f, trackW, sliderPos - static_cast<float> (x));
-    g.setColour (fillCol);
-    g.fillRoundedRectangle (static_cast<float> (x), trackY, fillW, 4.0f, 2.0f);
-
+    const float cy = static_cast<float> (y) + static_cast<float> (height) * 0.5f;
+    const auto col = s.getName() == "amber" ? Palette::amber : Palette::cyanDark;
+    g.setColour (juce::Colour (0xff1c1c20));
+    g.fillRoundedRectangle (static_cast<float> (x), cy - 2.0f, static_cast<float> (width), 4.0f, 2.0f);
+    g.setColour (col);
+    g.fillRoundedRectangle (static_cast<float> (x), cy - 2.0f, juce::jmax (0.0f, pos - static_cast<float> (x)), 4.0f, 2.0f);
     g.setColour (Palette::textMain);
-    g.fillEllipse (sliderPos - 6.0f, trackY - 4.0f, 12.0f, 12.0f);
-    g.setColour (fillCol);
-    g.drawEllipse (sliderPos - 6.0f, trackY - 4.0f, 12.0f, 12.0f, 1.5f);
+    g.fillEllipse (pos - 6.0f, cy - 6.0f, 12.0f, 12.0f);
+    g.setColour (col);
+    g.drawEllipse (pos - 6.0f, cy - 6.0f, 12.0f, 12.0f, 1.5f);
 }
 
-StemLevelerAudioProcessorEditor::StemLevelerAudioProcessorEditor (StemLevelerAudioProcessor& p)
-    : AudioProcessorEditor (&p), audioProcessor (p)
+//==============================================================================
+juce::Rectangle<int> WaveView::lane (int index) const
 {
-    setLookAndFeel (&customLnf);
-    setResizable (true, true);
-    setResizeLimits (760, 560, 1400, 1000);
-    setSize (960, 680);
+    auto r = getLocalBounds().reduced (10, 8);
+    const int h = (r.getHeight() - 6) / 2;
+    return index == 0 ? r.removeFromTop (h) : r.removeFromBottom (h);
+}
 
-    auto setupBtn = [this] (juce::TextButton& b)
+int WaveView::playheadX() const
+{
+    if (view.source == nullptr) return -1;
+    const auto r = lane (0);
+    return r.getX() + juce::roundToInt (juce::jlimit (0.0, 1.0, proc.getPosition() / view.source->seconds()) * (r.getWidth() - 1));
+}
+
+void WaveView::refreshPlayhead()
+{
+    const int x = playheadX();
+    if (x != lastX)
+    {
+        repaint (lastX - 2, 0, 5, getHeight());
+        repaint (x - 2, 0, 5, getHeight());
+        lastX = x;
+    }
+    if (lastOriginal != proc.isListeningOriginal())
+    {
+        lastOriginal = proc.isListeningOriginal();
+        repaint();
+    }
+}
+
+void WaveView::jumpTo (const juce::MouseEvent& e)
+{
+    if (view.source == nullptr) return;
+    const auto r = lane (0);
+    const double t = juce::jlimit (0.0, 0.999, static_cast<double> (e.x - r.getX()) / juce::jmax (1, r.getWidth()));
+    proc.seek (t * view.source->seconds());
+    refreshPlayhead();
+}
+
+void WaveView::paintLane (juce::Graphics& g, juce::Rectangle<int> r, const std::vector<float>& wave,
+                          juce::Colour col, const juce::String& name, bool active)
+{
+    const float mid = static_cast<float> (r.getCentreY());
+    const float half = static_cast<float> (r.getHeight()) * 0.48f;
+    const auto clip = g.getClipBounds();
+    const auto bins = static_cast<int> (wave.size());
+
+    g.setColour (col.withAlpha (active ? 0.95f : 0.45f));
+    for (int x = juce::jmax (0, clip.getX() - r.getX()); x < juce::jmin (r.getWidth(), clip.getRight() - r.getX()); ++x)
+    {
+        const int a = x * bins / r.getWidth(), b = juce::jmax (a + 1, (x + 1) * bins / r.getWidth());
+        float p = 0.0f;
+        for (int k = a; k < juce::jmin (b, bins); ++k) p = juce::jmax (p, wave[static_cast<size_t> (k)]);
+        const float h = juce::jmax (0.5f, juce::jmin (1.0f, p) * half);
+        g.fillRect (static_cast<float> (r.getX() + x), mid - h, 1.0f, h * 2.0f);
+    }
+
+    g.setFont (font (11.0f, true));
+    const int w = 74;
+    g.setColour (Palette::bgWell.withAlpha (0.8f));
+    g.fillRoundedRectangle (juce::Rectangle<int> (r.getX(), r.getY(), w, 17).toFloat(), 4.0f);
+    g.setColour (active ? col : Palette::textMuted);
+    g.drawText (name, r.getX(), r.getY(), w, 17, juce::Justification::centred);
+}
+
+void WaveView::paint (juce::Graphics& g)
+{
+    panel (g, getLocalBounds(), Palette::bgWell);
+
+    if (view.source == nullptr || view.leveled == nullptr)
+    {
+        auto r = getLocalBounds().reduced (16);
+        g.setColour (hover ? Palette::cyanLight : Palette::border.brighter (0.3f));
+        juce::Path box, dashed;
+        box.addRoundedRectangle (r.toFloat(), 10.0f);
+        const float dash[] = { 7.0f, 6.0f };
+        juce::PathStrokeType (1.5f).createDashedStroke (dashed, box, dash, 2);
+        g.fillPath (dashed);
+        const bool loading = proc.isBusy();
+        g.setColour (Palette::textMain);
+        g.setFont (font (20.0f, true));
+        g.drawText (loading ? utf ("Analizando y nivelando...") : utf ("Suelta aqu\xc3\xad tu stem"),
+                    r.withTrimmedBottom (r.getHeight() / 2).translated (0, 6), juce::Justification::centredBottom);
+        g.setColour (Palette::textMuted);
+        g.setFont (font (13.0f));
+        g.drawText (loading ? juce::String() : utf ("Desde el navegador de FL Studio o una carpeta de Windows (WAV, AIFF, FLAC, OGG, MP3)"),
+                    r.withTrimmedTop (r.getHeight() / 2).translated (0, 14), juce::Justification::centredTop);
+        return;
+    }
+
+    const bool original = proc.isListeningOriginal();
+    paintLane (g, lane (0), view.source->wave, Palette::waveGrey, "ORIGINAL", original);
+    const auto low = lane (1);
+    paintLane (g, low, view.leveled->wave, Palette::cyanLight, "NIVELADO", ! original);
+
+    // Curva de ganancia: 0 dB en el centro
+    const auto& gain = view.leveled->result.gainDb;
+    if (gain.size() > 1)
+    {
+        juce::Path path;
+        const float scale = static_cast<float> (low.getHeight()) * 0.42f / 24.0f;
+        for (int x = 0; x < low.getWidth(); ++x)
+        {
+            const auto i = static_cast<size_t> (static_cast<double> (x) / low.getWidth() * static_cast<double> (gain.size() - 1));
+            const float y = static_cast<float> (low.getCentreY()) - juce::jlimit (-24.0f, 24.0f, gain[i]) * scale;
+            if (x == 0) path.startNewSubPath (static_cast<float> (low.getX()), y);
+            else        path.lineTo (static_cast<float> (low.getX() + x), y);
+        }
+        g.setColour (Palette::bgOuter.withAlpha (0.8f));
+        g.strokePath (path, juce::PathStrokeType (3.5f));
+        g.setColour (Palette::amber);
+        g.strokePath (path, juce::PathStrokeType (1.6f));
+        g.setFont (font (10.5f));
+        g.drawText ("Ganancia", low.getRight() - 66, low.getY(), 62, 15, juce::Justification::right);
+    }
+
+    g.setColour (Palette::textMain);
+    g.fillRect (playheadX(), 6, 1, getHeight() - 12);
+
+    if (hover)
+    {
+        g.setColour (Palette::bgOuter.withAlpha (0.75f));
+        g.fillRoundedRectangle (getLocalBounds().toFloat(), 9.0f);
+        g.setColour (Palette::cyanLight);
+        g.setFont (font (20.0f, true));
+        g.drawText (utf ("Suelta para reemplazar el stem"), getLocalBounds(), juce::Justification::centred);
+    }
+}
+
+//==============================================================================
+void DragPad::paint (juce::Graphics& g)
+{
+    const auto r = getLocalBounds().toFloat().reduced (0.5f);
+    const auto col = ready ? Palette::amber : Palette::border.brighter (0.2f);
+    g.setColour (ready ? col.withAlpha (isMouseOver() ? 0.30f : 0.16f) : Palette::bgPanel);
+    g.fillRoundedRectangle (r, 9.0f);
+    g.setColour (col);
+    g.drawRoundedRectangle (r, 9.0f, 1.5f);
+
+    auto t = getLocalBounds().reduced (12, 6);
+    g.setColour (ready ? Palette::textMain : Palette::textMuted);
+    g.setFont (font (14.0f, true));
+    g.drawFittedText (utf ("ARRASTRA A LA PLAYLIST"), t.removeFromTop (t.getHeight() / 2), juce::Justification::centredBottom, 1);
+    g.setColour (Palette::textMuted);
+    g.setFont (font (11.0f));
+    g.drawFittedText (ready ? utf ("WAV nivelado, listo") : (proc.isBusy() ? utf ("Nivelando...") : utf ("Carga un stem primero")),
+                      t, juce::Justification::centredTop, 1);
+}
+
+void DragPad::mouseDrag (const juce::MouseEvent& e)
+{
+    if (dragging || ! ready || e.getDistanceFromDragStart() < 5)
+        return;
+
+    const auto f = proc.exportLeveled();
+    if (f == juce::File())
+        return;
+
+    dragging = true;
+    juce::Component::SafePointer<DragPad> safe (this);
+    const bool started = juce::DragAndDropContainer::performExternalDragDropOfFiles ({ f.getFullPathName() }, false, this, [safe]
+    {
+        if (safe != nullptr) safe->dragging = false;
+    });
+    if (! started) dragging = false;
+}
+
+//==============================================================================
+InfoOverlay::InfoOverlay()
+{
+    addAndMakeVisible (close);
+    close.setColour (juce::TextButton::buttonColourId, Palette::bgPanel);
+    close.onClick = [this] { setVisible (false); };
+}
+
+void InfoOverlay::resized()
+{
+    const auto b = box();
+    close.setBounds (b.getRight() - 98, b.getBottom() - 44, 80, 28);
+}
+
+void InfoOverlay::paint (juce::Graphics& g)
+{
+    g.fillAll (juce::Colour (0xd0000000));
+    panel (g, box(), Palette::bgChassis);
+    auto r = box().reduced (22, 18);
+    g.setColour (Palette::textMain);
+    g.setFont (font (16.0f, true));
+    g.drawText ("LOBO STEM LEVELER", r.removeFromTop (22), juce::Justification::left);
+    g.setColour (Palette::textMuted);
+    g.setFont (font (12.5f));
+    g.drawFittedText (utf ("Nivela stems completos frase por frase. Tu archivo original nunca se modifica. "
+                           "Los WAV nivelados se guardan en Documentos, carpeta LOBO STEM LEVELER: no la borres si los usas en un proyecto."),
+                      r.removeFromTop (66), juce::Justification::topLeft, 4);
+    r.removeFromTop (10);
+    g.setColour (Palette::textMain);
+    g.setFont (font (14.0f, true));
+    g.drawText ("Creado por Anderson El Lobo Alvarez", r.removeFromTop (22), juce::Justification::left);
+    g.setColour (Palette::cyanLight);
+    g.setFont (font (12.0f, true));
+    g.drawText ("LM Studio" + dotSep() + "Todos los derechos reservados.", r.removeFromTop (20), juce::Justification::left);
+}
+
+//==============================================================================
+StemLevelerAudioProcessorEditor::StemLevelerAudioProcessorEditor (StemLevelerAudioProcessor& p)
+    : AudioProcessorEditor (&p), proc (p)
+{
+    setLookAndFeel (&lnf);
+    addAndMakeVisible (waves);
+    addAndMakeVisible (dragPad);
+
+    for (auto* b : { &autoBtn, &peakBtn, &rmsBtn, &playBtn, &originalBtn, &leveledBtn, &loadBtn, &saveBtn, &restoreBtn, &infoBtn })
     {
         addAndMakeVisible (b);
-        b.setColour (juce::TextButton::buttonColourId, Palette::bgWell);
-        b.setColour (juce::TextButton::textColourOffId, Palette::textMuted);
-    };
+        b->setColour (juce::TextButton::buttonColourId, Palette::bgWell);
+        b->setColour (juce::TextButton::textColourOffId, Palette::textMuted);
+    }
 
-    setupBtn (autoBtn);
-    setupBtn (peakBtn);
-    setupBtn (rmsBtn);
-    setupBtn (origAbBtn);
-    setupBtn (procAbBtn);
-    setupBtn (restoreBtn);
-    setupBtn (resetMetersBtn);
-    setupBtn (infoBtn);
+    autoBtn.onClick = [this] { setMode (0); };
+    peakBtn.onClick = [this] { setMode (1); };
+    rmsBtn.onClick  = [this] { setMode (2); };
+    playBtn.onClick = [this] { proc.setPlaying (! proc.isPlaying()); refresh(); };
+    originalBtn.onClick = [this] { proc.setListenOriginal (true); refresh(); };
+    leveledBtn.onClick  = [this] { proc.setListenOriginal (false); refresh(); };
+    loadBtn.onClick = [this] { chooseFile(); };
+    saveBtn.onClick = [this] { saveToFolder(); };
+    restoreBtn.onClick = [this] { proc.restoreDefaults(); };
+    infoBtn.onClick = [this] { info.setVisible (true); info.toFront (false); };
 
-    addChildComponent (closeInfoBtn);
-    closeInfoBtn.setColour (juce::TextButton::buttonColourId, Palette::bgPanel);
-    closeInfoBtn.setColour (juce::TextButton::textColourOffId, Palette::textMain);
-
-    autoBtn.onClick = [this]
+    for (int i = 0; i < kCards; ++i)
     {
-        if (auto* param = audioProcessor.apvts.getParameter ("mode"))
-            param->setValueNotifyingHost (param->convertTo0to1 (0.0f));
-        updateButtonStyles();
-    };
-    peakBtn.onClick = [this]
-    {
-        if (auto* param = audioProcessor.apvts.getParameter ("mode"))
-            param->setValueNotifyingHost (param->convertTo0to1 (1.0f));
-        updateButtonStyles();
-    };
-    rmsBtn.onClick = [this]
-    {
-        if (auto* param = audioProcessor.apvts.getParameter ("mode"))
-            param->setValueNotifyingHost (param->convertTo0to1 (2.0f));
-        updateButtonStyles();
-    };
-
-    origAbBtn.onClick = [this]
-    {
-        if (auto* param = audioProcessor.apvts.getParameter ("bypassAb"))
-            param->setValueNotifyingHost (1.0f);
-        updateButtonStyles();
-    };
-    procAbBtn.onClick = [this]
-    {
-        if (auto* param = audioProcessor.apvts.getParameter ("bypassAb"))
-            param->setValueNotifyingHost (0.0f);
-        updateButtonStyles();
-    };
-
-    restoreBtn.onClick = [this]
-    {
-        audioProcessor.restoreAutoFactoryDefaults();
-        updateButtonStyles();
-    };
-    resetMetersBtn.onClick = [this]
-    {
-        audioProcessor.resetMeters();
-    };
-    infoBtn.onClick = [this]
-    {
-        showInfoOverlay = !showInfoOverlay;
-        closeInfoBtn.setVisible (showInfoOverlay);
-        repaint();
-    };
-    closeInfoBtn.onClick = [this]
-    {
-        showInfoOverlay = false;
-        closeInfoBtn.setVisible (false);
-        repaint();
-    };
-
-    auto setupSlider = [this] (juce::Slider& s, const juce::String& name)
-    {
-        s.setName (name);
+        auto& s = sliders[i];
+        s.setName (i >= 3 ? "amber" : "cyan");
         s.setSliderStyle (juce::Slider::LinearHorizontal);
         s.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
-        s.setScrollWheelEnabled (true);
         addAndMakeVisible (s);
-    };
+        attachments[i] = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (proc.apvts, kParamIds[i], s);
+    }
 
-    setupSlider (targetSlider, "target");
-    setupSlider (smoothSlider, "smooth");
-    setupSlider (floorSlider, "floor");
-    setupSlider (maxRangeSlider, "maxRange");
-    setupSlider (trimSlider, "trim");
-
-    targetAtt   = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts, "targetDb", targetSlider);
-    smoothAtt   = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts, "smoothMs", smoothSlider);
-    floorAtt    = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts, "floorDb", floorSlider);
-    maxRangeAtt = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts, "maxRangeDb", maxRangeSlider);
-    trimAtt     = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts, "trimDb", trimSlider);
-
-    updateButtonStyles();
+    addChildComponent (info);
+    setResizable (true, true);
+    setResizeLimits (820, 600, 1500, 1050);
+    setSize (960, 680);
+    refresh();
     startTimerHz (30);
 }
 
@@ -159,490 +317,256 @@ StemLevelerAudioProcessorEditor::~StemLevelerAudioProcessorEditor()
     setLookAndFeel (nullptr);
 }
 
-void StemLevelerAudioProcessorEditor::updateButtonStyles()
+void StemLevelerAudioProcessorEditor::setMode (int mode)
 {
-    const int modeVal = static_cast<int> (std::lround (audioProcessor.apvts.getRawParameterValue ("mode")->load()));
-    const bool bypass = (audioProcessor.apvts.getRawParameterValue ("bypassAb")->load() > 0.5f);
-
-    auto styleToggle = [] (juce::TextButton& b, bool active, juce::Colour activeBg, juce::Colour activeTxt)
+    const auto set = [this] (const char* id, float v)
     {
-        b.setColour (juce::TextButton::buttonColourId, active ? activeBg : Palette::bgWell);
-        b.setColour (juce::TextButton::textColourOffId, active ? activeTxt : Palette::textMuted);
+        if (auto* p = proc.apvts.getParameter (id))
+        {
+            p->beginChangeGesture();
+            p->setValueNotifyingHost (p->convertTo0to1 (v));
+            p->endChangeGesture();
+        }
     };
-
-    // En Auto el objetivo lo pone el tipo de stem; el slider actua en Peak y RMS
-    targetSlider.setEnabled (modeVal != 0);
-    targetSlider.setAlpha (modeVal != 0 ? 1.0f : 0.35f);
-
-    styleToggle (autoBtn,   modeVal == 0, juce::Colour (0xff064e3b), Palette::emerald);
-    styleToggle (peakBtn,   modeVal == 1, juce::Colour (0xff164e63), Palette::cyanLight);
-    styleToggle (rmsBtn,    modeVal == 2, juce::Colour (0xff164e63), Palette::cyanLight);
-    styleToggle (origAbBtn, bypass,       juce::Colour (0xff3f3f46), Palette::textMain);
-    styleToggle (procAbBtn, !bypass,      juce::Colour (0xff164e63), Palette::cyanLight);
-    styleToggle (infoBtn,   showInfoOverlay, juce::Colour (0xff27272a), Palette::amber);
+    if (mode == proc.getSettings().mode) return;
+    set ("mode", static_cast<float> (mode));
+    if (mode == 1) set ("targetDb", leveler::kAutoPeakTargetDb); // punto de partida logico de cada modo
+    if (mode == 2) set ("targetDb", leveler::kAutoRmsTargetDb);
+    refresh();
 }
 
-juce::String StemLevelerAudioProcessorEditor::formatDb (float db) const
+bool StemLevelerAudioProcessorEditor::isInterestedInFileDrag (const juce::StringArray& files)
 {
-    if (db <= -115.0f) return "-inf";
-    return juce::String (db > 0.0f ? "+" : "") + juce::String (db, 1);
+    // Si se suelta aqui el propio WAV nivelado por error, no se vuelve a nivelar
+    return ! dragPad.isDragging() && files.size() > 0 && StemLevelerAudioProcessor::canLoad (juce::File (files[0]));
+}
+
+void StemLevelerAudioProcessorEditor::filesDropped (const juce::StringArray& files, int, int)
+{
+    waves.setDropHover (false);
+    if (files.size() > 0) proc.loadFile (juce::File (files[0]));
+}
+
+void StemLevelerAudioProcessorEditor::chooseFile()
+{
+    chooser = std::make_unique<juce::FileChooser> ("Elige un stem", view.source != nullptr ? view.source->file : juce::File(),
+                                                   "*.wav;*.aif;*.aiff;*.flac;*.ogg;*.mp3");
+    juce::Component::SafePointer<StemLevelerAudioProcessorEditor> safe (this);
+    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                          [safe] (const juce::FileChooser& c)
+                          {
+                              if (safe != nullptr && c.getResult().existsAsFile())
+                                  safe->proc.loadFile (c.getResult());
+                          });
+}
+
+void StemLevelerAudioProcessorEditor::saveToFolder()
+{
+    const auto f = proc.exportLeveled();
+    if (f.existsAsFile()) f.revealToUser();
 }
 
 void StemLevelerAudioProcessorEditor::timerCallback()
 {
-    const float instPeak = audioProcessor.liveOutPeakDb.load();
-    const float instRms  = audioProcessor.liveOutRmsDb.load();
+    refresh();
+    waves.refreshPlayhead();
+}
 
-    meterRmsSmooth = instRms > meterRmsSmooth
-        ? (meterRmsSmooth * 0.4f + instRms * 0.6f)
-        : std::max (-70.0f, meterRmsSmooth - 0.9f);
-
-    meterPeakSmooth = instPeak > meterPeakSmooth
-        ? instPeak
-        : std::max (-70.0f, meterPeakSmooth - 1.3f);
-
-    if (instPeak >= meterHoldDb)
+void StemLevelerAudioProcessorEditor::refresh()
+{
+    const int rev = proc.getRevision();
+    if (view.revision != rev || (view.source == nullptr && rev > 0))
     {
-        meterHoldDb = instPeak;
-        meterHoldCounter = 32;
-    }
-    else if (meterHoldCounter > 0)
-    {
-        meterHoldCounter--;
-    }
-    else
-    {
-        meterHoldDb = std::max (-70.0f, meterHoldDb - 0.9f);
+        view = proc.getView();
+        waves.setView (view);
     }
 
-    updateButtonStyles();
+    const auto s = proc.getSettings();
+    const bool ready = proc.isReady(), busy = proc.isBusy(), playing = proc.isPlaying(), orig = proc.isListeningOriginal();
+    const auto time = view.source != nullptr ? timeText (proc.getPosition()) : juce::String();
+
+    // Se repinta solo cuando cambia algo visible
+    juce::String now;
+    now << rev << '|' << s.mode << '|' << s.target << '|' << s.smoothMs << '|' << s.floorDb << '|' << s.range << '|' << s.trim
+        << '|' << (ready ? 1 : 0) << (busy ? 1 : 0) << (playing ? 1 : 0) << (orig ? 1 : 0) << '|' << time;
+    if (now == signature) return;
+    signature = now;
+
+    const auto style = [] (juce::TextButton& b, bool on, juce::Colour bg, juce::Colour text)
+    {
+        b.setColour (juce::TextButton::buttonColourId, on ? bg : Palette::bgWell);
+        b.setColour (juce::TextButton::textColourOffId, on ? text : Palette::textMuted);
+    };
+    const juce::Colour deepCyan (0xff164e63);
+    style (autoBtn, s.mode == 0, juce::Colour (0xff064e3b), Palette::emerald);
+    style (peakBtn, s.mode == 1, deepCyan, Palette::cyanLight);
+    style (rmsBtn,  s.mode == 2, deepCyan, Palette::cyanLight);
+    style (originalBtn, orig, juce::Colour (0xff3f3f46), Palette::textMain);
+    style (leveledBtn, ! orig, deepCyan, Palette::cyanLight);
+    style (playBtn, playing, juce::Colour (0xff064e3b), Palette::emerald);
+    playBtn.setButtonText (playing ? "Pausa" : "Escuchar");
+    playBtn.setEnabled (view.leveled != nullptr);
+    saveBtn.setEnabled (ready);
+    dragPad.setReady (ready);
+    dragPad.repaint();
+    sliders[0].setEnabled (s.mode != 0); // en Auto el objetivo lo pone el tipo de stem
+    sliders[0].setAlpha (s.mode != 0 ? 1.0f : 0.35f);
+    if (view.leveled == nullptr) waves.repaint();
     repaint();
 }
 
 void StemLevelerAudioProcessorEditor::resized()
 {
     auto area = getLocalBounds().reduced (14);
-    auto header = area.removeFromTop (44);
-
-    infoBtn.setBounds (header.removeFromRight (32).reduced (0, 6));
+    auto header = area.removeFromTop (40);
+    infoBtn.setBounds (header.removeFromRight (32).reduced (0, 5));
     header.removeFromRight (8);
-    resetMetersBtn.setBounds (header.removeFromRight (118).reduced (0, 6));
+    restoreBtn.setBounds (header.removeFromRight (90).reduced (0, 5));
     header.removeFromRight (8);
-    restoreBtn.setBounds (header.removeFromRight (112).reduced (0, 6));
+    loadBtn.setBounds (header.removeFromRight (110).reduced (0, 5));
 
     area.removeFromTop (10);
+    controls = area.removeFromBottom (148);
+    area.removeFromBottom (10);
+    auto statRow = area.removeFromBottom (66);
+    area.removeFromBottom (10);
+    auto transport = area.removeFromBottom (52);
+    area.removeFromBottom (10);
+    waves.setBounds (area);
 
-    displayBounds = area.removeFromTop (juce::jmax (170, static_cast<int> (area.getHeight() * 0.40f)));
-    area.removeFromTop (10);
+    dragPad.setBounds (transport.removeFromRight (250));
+    transport.removeFromRight (10);
+    saveBtn.setBounds (transport.removeFromRight (104).reduced (0, 9));
+    playBtn.setBounds (transport.removeFromLeft (96).reduced (0, 9));
+    transport.removeFromLeft (10);
+    originalBtn.setBounds (transport.removeFromLeft (82).reduced (0, 9));
+    transport.removeFromLeft (4);
+    leveledBtn.setBounds (transport.removeFromLeft (82).reduced (0, 9));
+    transport.removeFromLeft (10);
+    statusArea = transport;
 
-    meterBounds = area.removeFromTop (62);
-    area.removeFromTop (10);
-
-    statsBounds = area.removeFromTop (68);
-    auto leftTransport = statsBounds.removeFromLeft (230);
-    auto abArea = leftTransport.reduced (10, 14);
-    origAbBtn.setBounds (abArea.removeFromLeft (abArea.getWidth() / 2).reduced (2));
-    procAbBtn.setBounds (abArea.reduced (2));
-
-    area.removeFromTop (10);
-    controlsBounds = area;
-
-    auto ctrlInner = controlsBounds.reduced (14, 12);
-    auto modeRow = ctrlInner.removeFromTop (28);
-    auto modePill = modeRow.removeFromRight (190);
-    autoBtn.setBounds (modePill.removeFromLeft (62).reduced (2));
-    peakBtn.setBounds (modePill.removeFromLeft (62).reduced (2));
-    rmsBtn.setBounds (modePill.reduced (2));
-
-    ctrlInner.removeFromTop (10);
-
-    const int cols = 5;
-    const int gap = 10;
-    const int cardW = (ctrlInner.getWidth() - gap * (cols - 1)) / cols;
-    juce::Slider* sliders[] = { &targetSlider, &smoothSlider, &floorSlider, &maxRangeSlider, &trimSlider };
-
-    for (int i = 0; i < cols; ++i)
+    const int statW = (statRow.getWidth() - 20) / 3;
+    for (auto& r : stats)
     {
-        auto card = juce::Rectangle<int> (ctrlInner.getX() + i * (cardW + gap), ctrlInner.getY(), cardW, ctrlInner.getHeight());
-        sliders[i]->setBounds (card.reduced (10, 24).withY (card.getY() + 34).withHeight (26));
+        r = statRow.removeFromLeft (statW);
+        statRow.removeFromLeft (10);
     }
 
-    auto modal = getLocalBounds().withSizeKeepingCentre (380, 240);
-    closeInfoBtn.setBounds (modal.getRight() - 94, modal.getBottom() - 44, 78, 28);
+    auto inner = controls.reduced (12, 10);
+    auto top = inner.removeFromTop (28);
+    rmsBtn.setBounds (top.removeFromRight (62).reduced (2, 1));
+    peakBtn.setBounds (top.removeFromRight (62).reduced (2, 1));
+    autoBtn.setBounds (top.removeFromRight (62).reduced (2, 1));
+    inner.removeFromTop (8);
+    const int cardW = (inner.getWidth() - 10 * (kCards - 1)) / kCards;
+    for (int i = 0; i < kCards; ++i)
+    {
+        cards[i] = inner.removeFromLeft (cardW);
+        inner.removeFromLeft (10);
+        sliders[i].setBounds (cards[i].reduced (8, 0).removeFromBottom (34));
+    }
+    info.setBounds (getLocalBounds());
 }
 
 void StemLevelerAudioProcessorEditor::paint (juce::Graphics& g)
 {
     g.fillAll (Palette::bgOuter);
-
-    auto chassis = getLocalBounds().reduced (6).toFloat();
     g.setColour (Palette::bgChassis);
-    g.fillRoundedRectangle (chassis, 14.0f);
-    g.setColour (Palette::borderDark);
-    g.drawRoundedRectangle (chassis, 14.0f, 1.0f);
-    g.setColour (Palette::highlightTop);
-    g.drawLine (chassis.getX() + 14.0f, chassis.getY() + 1.0f, chassis.getRight() - 14.0f, chassis.getY() + 1.0f, 1.0f);
+    g.fillRoundedRectangle (getLocalBounds().reduced (5).toFloat(), 13.0f);
+    g.setColour (Palette::border);
+    g.drawRoundedRectangle (getLocalBounds().reduced (5).toFloat(), 13.0f, 1.0f);
 
-    // Header
-    auto area = getLocalBounds().reduced (14);
-    auto header = area.removeFromTop (44);
+    const auto s = proc.getSettings();
+    const int cat = view.source != nullptr ? view.source->category : 0;
+    const bool peak = leveler::usesPeak (s.mode, cat);
 
+    // Cabecera
     g.setColour (Palette::textMain);
-    g.setFont (juce::Font (juce::FontOptions (15.0f).withStyle ("Bold")));
-    g.drawText ("LOBO STEM LEVELER", header.getX(), header.getY() + 2, 320, 20, juce::Justification::left);
+    g.setFont (font (17.0f, true));
+    g.drawText ("LOBO STEM LEVELER", 18, 14, 210, 40, juce::Justification::centredLeft);
 
-    g.setColour (Palette::textMuted);
-    g.setFont (juce::Font (juce::FontOptions (11.0f)));
-    g.drawText ("Gain Staging Transparente" + dotSep() + "Peak & RMS (PDC Lookahead)", header.getX(), header.getY() + 22, 340, 16, juce::Justification::left);
-
-    // Detected badge
-    const int cat = audioProcessor.detectedCategory.load();
-    juce::String catLabel = "Analizando audio...";
-    juce::String catRec   = "AUTO";
-    if (cat == 1)      { catLabel = "Voz / Lead Dinamico"; catRec = "PEAK -6 dB"; }
-    else if (cat == 2) { catLabel = "Bateria / Percusion"; catRec = "RMS -18 dB"; }
-    else if (cat == 3) { catLabel = "Bajo / Sub";          catRec = "RMS -18 dB"; }
-    else if (cat == 4) { catLabel = "Instrumento / Synth"; catRec = "RMS -18 dB"; }
-
-    auto badgeRect = juce::Rectangle<float> (static_cast<float> (header.getX() + 340), static_cast<float> (header.getY() + 8), 245.0f, 26.0f);
-    if (badgeRect.getRight() < static_cast<float> (restoreBtn.getX() - 10))
+    if (view.source != nullptr)
     {
-        g.setColour (Palette::bgWell);
-        g.fillRoundedRectangle (badgeRect, 7.0f);
-        g.setColour (Palette::borderDark);
-        g.drawRoundedRectangle (badgeRect, 7.0f, 1.0f);
-
-        g.setColour (cat == 0 ? Palette::amber : Palette::emerald);
-        g.fillEllipse (badgeRect.getX() + 10.0f, badgeRect.getCentreY() - 3.5f, 7.0f, 7.0f);
-
+        static const char* const names[] = { "Silencio", "Voz", "Bater\xc3\xad""a / Percusi\xc3\xb3n", "Bajo", "Instrumento" };
+        const auto text = utf (names[juce::jlimit (0, 4, cat)]) + dotSep() + (peak ? "Peak " : "RMS ")
+                        + juce::String (leveler::effectiveTarget (s, cat), 0) + " dB";
+        const juce::Rectangle<int> badge (236, 21, juce::jmin (260, loadBtn.getX() - 250), 26);
+        panel (g, badge, Palette::bgWell);
+        g.setColour (Palette::emerald);
+        g.fillEllipse (static_cast<float> (badge.getX() + 10), static_cast<float> (badge.getCentreY()) - 3.5f, 7.0f, 7.0f);
         g.setColour (Palette::textMain);
-        g.setFont (juce::Font (juce::FontOptions (11.0f).withStyle ("Bold")));
-        g.drawText (catLabel + dotSep() + catRec, badgeRect.reduced (22, 0).toNearestInt(), juce::Justification::centredLeft);
+        g.setFont (font (12.0f, true));
+        g.drawFittedText (text, badge.withTrimmedLeft (24).withTrimmedRight (8), juce::Justification::centredLeft, 1);
     }
 
-    auto drawRaisedPanel = [&g] (juce::Rectangle<int> bounds)
+    // Estado
     {
-        auto f = bounds.toFloat();
-        g.setColour (Palette::bgPanel);
-        g.fillRoundedRectangle (f, 10.0f);
-        g.setColour (Palette::borderDark);
-        g.drawRoundedRectangle (f, 10.0f, 1.0f);
-        g.setColour (Palette::highlightTop);
-        g.drawLine (f.getX() + 10.0f, f.getY() + 1.0f, f.getRight() - 10.0f, f.getY() + 1.0f, 1.0f);
-    };
-
-    // 1) Scrolling Waveform & Gain Curve Display
-    {
-        auto df = displayBounds.toFloat();
-        g.setColour (Palette::bgWell);
-        g.fillRoundedRectangle (df, 10.0f);
-        g.setColour (Palette::borderDark);
-        g.drawRoundedRectangle (df, 10.0f, 1.0f);
-
-        auto waveRect = displayBounds.reduced (10, 26).withBottom (displayBounds.getBottom() - 10);
-        const float midY = static_cast<float> (waveRect.getCentreY());
-        const float ampH = static_cast<float> (waveRect.getHeight()) * 0.44f;
-
-        // Legend bar
-        g.setFont (juce::Font (juce::FontOptions (11.0f)));
-        g.setColour (Palette::textMuted);
-        g.drawText ("Original", displayBounds.getX() + 14, displayBounds.getY() + 5, 70, 16, juce::Justification::left);
-        g.setColour (Palette::cyanLight);
-        g.drawText ("Nivelado", displayBounds.getX() + 80, displayBounds.getY() + 5, 70, 16, juce::Justification::left);
-        g.setColour (Palette::amber);
-        g.drawText ("Curva Gain Ride", displayBounds.getX() + 150, displayBounds.getY() + 5, 130, 16, juce::Justification::left);
-
-        const float targetDb  = audioProcessor.getEffectiveTargetDb();
-        const float maxRange  = audioProcessor.apvts.getRawParameterValue ("maxRangeDb")->load();
-        const bool isPeakMode = (audioProcessor.activeEffectiveMode.load() == 0);
-        const bool isBypassed = (audioProcessor.apvts.getRawParameterValue ("bypassAb")->load() > 0.5f);
-
-        g.setColour (juce::Colour (0x12ffffff));
-        g.drawHorizontalLine (static_cast<int> (midY), static_cast<float> (waveRect.getX()), static_cast<float> (waveRect.getRight()));
-
-        // Target dashed reference lines
-        const float targetAmp = std::pow (10.0f, targetDb / 20.0f);
-        const float yTopT = midY - targetAmp * ampH;
-        const float yBotT = midY + targetAmp * ampH;
-        g.setColour (isPeakMode ? Palette::cyanDark.withAlpha (0.65f) : Palette::emerald.withAlpha (0.50f));
-        const float dashLens[] = { 5.0f, 4.0f };
-        g.drawDashedLine (juce::Line<float> (static_cast<float> (waveRect.getX()), yTopT, static_cast<float> (waveRect.getRight()), yTopT), dashLens, 2, 1.0f);
-        g.drawDashedLine (juce::Line<float> (static_cast<float> (waveRect.getX()), yBotT, static_cast<float> (waveRect.getRight()), yBotT), dashLens, 2, 1.0f);
-
-        const int N = StemLevelerAudioProcessor::kHistorySize;
-        const int wIdx = audioProcessor.histWriteIdx.load (std::memory_order_acquire);
-        const float stepX = static_cast<float> (waveRect.getWidth()) / static_cast<float> (N);
-
-        juce::Path gainPath;
-        for (int k = 0; k < N; ++k)
+        auto r = statusArea;
+        g.setFont (font (12.0f, true));
+        if (view.error.isNotEmpty())
         {
-            const int idx = (wIdx + k) % N;
-            const float x = static_cast<float> (waveRect.getX()) + static_cast<float> (k) * stepX;
-            const float barW = std::max (1.5f, stepX - 0.5f);
-
-            const float origP = juce::jlimit (0.0f, 1.0f, audioProcessor.histOrigPeak[idx].load (std::memory_order_relaxed));
-            const float procP = juce::jlimit (0.0f, 1.0f, audioProcessor.histProcPeak[idx].load (std::memory_order_relaxed));
-            const float gDb   = audioProcessor.histGainDb[idx].load (std::memory_order_relaxed);
-
-            g.setColour (isBypassed ? juce::Colour (0xd9e2e8f0) : juce::Colour (0x3894a3b8));
-            const float oH = std::max (1.0f, origP * ampH);
-            g.fillRect (x, midY - oH, barW, oH * 2.0f);
-
-            if (!isBypassed)
-            {
-                g.setColour (Palette::cyanDark.withAlpha (0.82f));
-                const float pH = std::max (1.0f, procP * ampH);
-                g.fillRect (x, midY - pH, barW, pH * 2.0f);
-            }
-
-            const float gY = midY - (gDb / std::max (6.0f, maxRange)) * (ampH * 0.85f);
-            if (k == 0) gainPath.startNewSubPath (x, gY);
-            else        gainPath.lineTo (x, gY);
+            g.setColour (Palette::red);
+            g.drawFittedText (view.error, r, juce::Justification::centredLeft, 3, 0.8f);
         }
-
-        g.setColour (Palette::amber);
-        g.strokePath (gainPath, juce::PathStrokeType (1.8f));
-    }
-
-    // 2) Horizontal Live Output + Gain Ride Meter
-    {
-        drawRaisedPanel (meterBounds);
-        auto inner = meterBounds.reduced (14, 8);
-        auto labelRow = inner.removeFromTop (16);
-
-        const float liveGain = audioProcessor.liveGainRideDb.load();
-        const bool isBypassed = (audioProcessor.apvts.getRawParameterValue ("bypassAb")->load() > 0.5f);
-
-        g.setFont (juce::Font (juce::FontOptions (11.0f).withStyle ("Bold")));
-        g.setColour (Palette::textMain);
-        g.drawText ("Salida en Vivo (dBFS):  " + (meterHoldDb <= -65.0f ? "-inf" : juce::String (meterHoldDb, 1) + " dBFS"),
-                    labelRow.getX(), labelRow.getY(), 260, 16, juce::Justification::left);
-
-        g.setColour (Palette::amber);
-        g.drawText ("Gain Ride:  " + (isBypassed ? juce::String ("BYPASS") : formatDb (liveGain) + " dB"),
-                    labelRow.getRight() - 180, labelRow.getY(), 180, 16, juce::Justification::right);
-
-        inner.removeFromTop (4);
-        const int splitX = inner.getX() + static_cast<int> (inner.getWidth() * 0.65f);
-        auto levelBar = juce::Rectangle<float> (static_cast<float> (inner.getX()), static_cast<float> (inner.getY()),
-                                                static_cast<float> (splitX - inner.getX() - 14), 12.0f);
-        auto rideBar  = juce::Rectangle<float> (static_cast<float> (splitX), static_cast<float> (inner.getY()),
-                                                static_cast<float> (inner.getRight() - splitX), 12.0f);
-
-        auto dbToNorm = [] (float db) { return juce::jlimit (0.0f, 1.0f, (db + 60.0f) / 60.0f); };
-
-        g.setColour (Palette::bgOuter);
-        g.fillRoundedRectangle (levelBar, 3.0f);
-
-        const float peakW = dbToNorm (meterPeakSmooth) * levelBar.getWidth();
-        const float rmsW  = dbToNorm (meterRmsSmooth) * levelBar.getWidth();
-
-        if (peakW > 0.5f)
+        else if (view.source != nullptr)
         {
-            g.setColour (Palette::cyanDark.withAlpha (0.35f));
-            g.fillRect (levelBar.getX(), levelBar.getY(), peakW, levelBar.getHeight());
-        }
-        if (rmsW > 0.5f)
-        {
-            juce::ColourGradient grad (Palette::emerald, levelBar.getX(), 0.0f,
-                                       Palette::redClip, levelBar.getRight(), 0.0f, false);
-            grad.addColour (0.75, Palette::cyanDark);
-            grad.addColour (0.92, Palette::amber);
-            g.setGradientFill (grad);
-            g.fillRect (levelBar.getX(), levelBar.getY() + 2.0f, rmsW, levelBar.getHeight() - 4.0f);
-        }
-
-        if (meterHoldDb > -59.5f)
-        {
-            const float hx = levelBar.getX() + dbToNorm (meterHoldDb) * levelBar.getWidth();
-            g.setColour (meterHoldDb > -0.5f ? Palette::redClip : Palette::textMain);
-            g.fillRect (std::min (levelBar.getRight() - 2.0f, hx), levelBar.getY(), 2.0f, levelBar.getHeight());
-        }
-
-        const float targetDb = audioProcessor.getEffectiveTargetDb();
-        const float tx = levelBar.getX() + dbToNorm (targetDb) * levelBar.getWidth();
-        g.setColour (Palette::amber);
-        g.drawLine (tx, levelBar.getY() - 2.0f, tx, levelBar.getBottom() + 2.0f, 1.5f);
-
-        g.setColour (Palette::bgOuter);
-        g.fillRoundedRectangle (rideBar, 3.0f);
-        const float centerX = rideBar.getCentreX();
-        g.setColour (juce::Colour (0x33ffffff));
-        g.fillRect (centerX - 0.5f, rideBar.getY(), 1.0f, rideBar.getHeight());
-
-        const float maxRange = std::max (3.0f, audioProcessor.apvts.getRawParameterValue ("maxRangeDb")->load());
-        const float rideNorm = juce::jlimit (-1.0f, 1.0f, (isBypassed ? 0.0f : liveGain) / maxRange);
-        const float rw = std::abs (rideNorm) * (rideBar.getWidth() * 0.5f);
-        if (rw > 0.5f)
-        {
-            g.setColour (liveGain >= 0.0f ? Palette::cyanDark : Palette::amber);
-            if (liveGain >= 0.0f) g.fillRect (centerX, rideBar.getY() + 2.0f, rw, rideBar.getHeight() - 4.0f);
-            else                  g.fillRect (centerX - rw, rideBar.getY() + 2.0f, rw, rideBar.getHeight() - 4.0f);
-        }
-    }
-
-    // 3) Transport A/B & Readout Cards
-    {
-        auto fullStatsRow = juce::Rectangle<int> (getLocalBounds().reduced (14).getX(), statsBounds.getY(),
-                                                  getLocalBounds().reduced (14).getWidth(), statsBounds.getHeight());
-        auto leftBox = fullStatsRow.removeFromLeft (230);
-        drawRaisedPanel (leftBox);
-
-        fullStatsRow.removeFromLeft (10);
-        const int cardW = (fullStatsRow.getWidth() - 20) / 3;
-
-        auto c1 = fullStatsRow.removeFromLeft (cardW);
-        fullStatsRow.removeFromLeft (10);
-        auto c2 = fullStatsRow.removeFromLeft (cardW);
-        fullStatsRow.removeFromLeft (10);
-        auto c3 = fullStatsRow;
-
-        drawRaisedPanel (c1);
-        drawRaisedPanel (c2);
-        drawRaisedPanel (c3);
-
-        auto drawStatCard = [&g] (juce::Rectangle<int> r, const juce::String& title, juce::Colour titleCol,
-                                  const juce::String& l1, const juce::String& v1, juce::Colour v1Col,
-                                  const juce::String& l2, const juce::String& v2, juce::Colour v2Col)
-        {
-            auto pad = r.reduced (12, 8);
-            g.setFont (juce::Font (juce::FontOptions (11.0f).withStyle ("Bold")));
-            g.setColour (titleCol);
-            g.drawText (title, pad.removeFromTop (16), juce::Justification::left);
-
-            pad.removeFromTop (4);
-            auto row1 = pad.removeFromTop (16);
-            g.setFont (juce::Font (juce::FontOptions (11.5f)));
-            g.setColour (Palette::textMuted);
-            g.drawText (l1, row1, juce::Justification::left);
-            g.setColour (v1Col);
-            g.drawText (v1, row1, juce::Justification::right);
-
-            auto row2 = pad.removeFromTop (16);
-            g.setColour (Palette::textMuted);
-            g.drawText (l2, row2, juce::Justification::left);
-            g.setColour (v2Col);
-            g.drawText (v2, row2, juce::Justification::right);
-        };
-
-        const float op = audioProcessor.origPeakDb.load();
-        const float orms = audioProcessor.origRmsDb.load();
-        const float pp = audioProcessor.procPeakDb.load();
-        const float prms = audioProcessor.procRmsDb.load();
-        const float mnG = audioProcessor.minGainAppliedDb.load();
-        const float mxG = audioProcessor.maxGainAppliedDb.load();
-        const bool clipping = (pp > -0.1f);
-
-        drawStatCard (c1, "Original (dBFS)", Palette::textMuted,
-                      "Peak", formatDb (op), Palette::textMain,
-                      "RMS",  formatDb (orms), Palette::textMuted);
-
-        drawStatCard (c2, clipping ? "Nivelado (CLIP)" : "Nivelado (dBFS)",
-                      clipping ? Palette::redClip : Palette::cyanLight,
-                      "Peak", formatDb (pp), clipping ? Palette::redClip : Palette::cyanLight,
-                      "RMS",  formatDb (prms), Palette::emerald);
-
-        drawStatCard (c3, "Gain Ride Aplicado", Palette::amber,
-                      "Atenua", formatDb (mnG) + " dB", Palette::amber,
-                      "Sube",   formatDb (mxG) + " dB", Palette::textMain);
-    }
-
-    // 4) Controls Panel
-    {
-        drawRaisedPanel (controlsBounds);
-        auto ctrlInner = controlsBounds.reduced (14, 12);
-        auto topRow = ctrlInner.removeFromTop (28);
-
-        g.setFont (juce::Font (juce::FontOptions (11.5f).withStyle ("Bold")));
-        g.setColour (Palette::textMain);
-        g.drawText ("PARAMETROS DE NIVELACION", topRow, juce::Justification::centredLeft);
-
-        ctrlInner.removeFromTop (10);
-
-        const float targetDb  = audioProcessor.getEffectiveTargetDb();
-        const float smoothMs  = audioProcessor.apvts.getRawParameterValue ("smoothMs")->load();
-        const float floorDb   = audioProcessor.apvts.getRawParameterValue ("floorDb")->load();
-        const float maxRange  = audioProcessor.apvts.getRawParameterValue ("maxRangeDb")->load();
-        const float trimDb    = audioProcessor.apvts.getRawParameterValue ("trimDb")->load();
-        const bool isPeakMode = (audioProcessor.activeEffectiveMode.load() == 0);
-
-        struct CardInfo { juce::String name; juce::String val; juce::Colour valCol; juce::String hint; };
-        CardInfo cards[5] = {
-            { isPeakMode ? "Objetivo (PEAK)" : "Objetivo (RMS)", juce::String (targetDb, 1) + " dBFS", Palette::cyanLight, "Nivel meta" },
-            { "Suavizado (Ride)", juce::String (static_cast<int> (smoothMs)) + " ms", Palette::textMain, "Agil <-> Lento" },
-            { "Umbral Silencio",  juce::String (static_cast<int> (floorDb)) + " dBFS", Palette::textMain, "Respeta pausas" },
-            { "Rango Maximo",     "+/-" + juce::String (static_cast<int> (maxRange)) + " dB", Palette::amber, "Limite boost/cut" },
-            { "Trim Manual",      formatDb (trimDb) + " dB", Palette::amber, "Ajuste fino DAW" }
-        };
-
-        const int cols = 5;
-        const int gap = 10;
-        const int cardW = (ctrlInner.getWidth() - gap * (cols - 1)) / cols;
-
-        for (int i = 0; i < cols; ++i)
-        {
-            auto card = juce::Rectangle<int> (ctrlInner.getX() + i * (cardW + gap), ctrlInner.getY(), cardW, ctrlInner.getHeight());
-            auto cf = card.toFloat();
-            g.setColour (Palette::bgWell);
-            g.fillRoundedRectangle (cf, 8.0f);
-            g.setColour (Palette::borderDark);
-            g.drawRoundedRectangle (cf, 8.0f, 1.0f);
-
-            auto pad = card.reduced (10, 8);
-            auto hRow = pad.removeFromTop (18);
-            g.setFont (juce::Font (juce::FontOptions (11.0f).withStyle ("Bold")));
             g.setColour (Palette::textMain);
-            g.drawText (cards[i].name, hRow, juce::Justification::left);
-
-            g.setColour (cards[i].valCol);
-            g.drawText (cards[i].val, hRow, juce::Justification::right);
-
-            g.setFont (juce::Font (juce::FontOptions (10.0f)));
+            g.drawFittedText (view.source->file.getFileName(), r.removeFromTop (r.getHeight() / 2), juce::Justification::bottomLeft, 1, 0.8f);
             g.setColour (Palette::textMuted);
-            g.drawText (cards[i].hint, card.getX() + 10, card.getBottom() - 20, card.getWidth() - 20, 14, juce::Justification::left);
+            g.setFont (font (11.5f));
+            g.drawText (timeText (proc.getPosition()) + " / " + timeText (view.source->seconds())
+                            + (proc.isBusy() ? dotSep() + "Nivelando..." : juce::String()),
+                        r, juce::Justification::topLeft);
         }
     }
 
-    // 5) Credits Overlay Modal
-    if (showInfoOverlay)
+    // Lecturas
     {
-        g.setColour (juce::Colour (0xbf000000));
-        g.fillRect (getLocalBounds());
+        const bool has = view.leveled != nullptr;
+        const auto& res = has ? view.leveled->result : leveler::Result();
+        const auto card = [&] (int i, const juce::String& title, juce::Colour col, const juce::String& l1, const juce::String& v1,
+                               const juce::String& l2, const juce::String& v2)
+        {
+            panel (g, stats[i]);
+            auto r = stats[i].reduced (12, 7);
+            g.setFont (font (11.5f, true));
+            g.setColour (col);
+            g.drawText (title, r.removeFromTop (17), juce::Justification::centredLeft);
+            g.setFont (font (12.0f));
+            for (int row = 0; row < 2; ++row)
+            {
+                auto line = r.removeFromTop (17);
+                g.setColour (Palette::textMuted);
+                g.drawText (row == 0 ? l1 : l2, line, juce::Justification::centredLeft);
+                g.setColour (Palette::textMain);
+                g.drawText (has ? (row == 0 ? v1 : v2) : juce::String ("--"), line, juce::Justification::centredRight);
+            }
+        };
+        card (0, "Original", Palette::textMuted, "Peak", dbText (res.before.peakDb) + " dBFS", "RMS", dbText (res.before.rmsDb) + " dBFS");
+        card (1, "Nivelado", Palette::cyanLight, "Peak", dbText (res.after.peakDb) + " dBFS", "RMS", dbText (res.after.rmsDb) + " dBFS");
+        card (2, "Ganancia aplicada", Palette::amber, "Rango", dbText (res.minGainDb) + " a " + dbText (res.maxGainDb) + " dB",
+              "Tramos", juce::String (res.phrases));
+    }
 
-        auto modal = getLocalBounds().withSizeKeepingCentre (380, 240).toFloat();
-        g.setColour (Palette::bgChassis);
-        g.fillRoundedRectangle (modal, 14.0f);
-        g.setColour (Palette::borderDark);
-        g.drawRoundedRectangle (modal, 14.0f, 1.5f);
+    // Ajustes
+    panel (g, controls);
+    g.setColour (Palette::textMain);
+    g.setFont (font (12.0f, true));
+    g.drawText (utf ("AJUSTES"), controls.reduced (14, 10).removeFromTop (28), juce::Justification::centredLeft);
 
-        auto mPad = modal.toNearestInt().reduced (22, 18);
-        g.setFont (juce::Font (juce::FontOptions (15.0f).withStyle ("Bold")));
-        g.setColour (Palette::textMain);
-        g.drawText ("LOBO STEM LEVELER" + dotSep() + "VST3", mPad.removeFromTop (22), juce::Justification::left);
-
-        g.setFont (juce::Font (juce::FontOptions (11.5f)));
+    const juce::String names[kCards] = { peak ? "Objetivo (Peak)" : "Objetivo (RMS)", "Suavizado", "Umbral silencio", utf ("Rango m\xc3\xa1ximo"), "Trim" };
+    const juce::String values[kCards] = {
+        juce::String (leveler::effectiveTarget (s, cat), 1) + " dBFS", juce::String (juce::roundToInt (s.smoothMs)) + " ms",
+        juce::String (juce::roundToInt (s.floorDb)) + " dBFS", utf ("\xc2\xb1") + juce::String (juce::roundToInt (s.range)) + " dB", dbText (s.trim) + " dB" };
+    for (int i = 0; i < kCards; ++i)
+    {
+        panel (g, cards[i], Palette::bgWell);
+        auto r = cards[i].reduced (10, 7);
         g.setColour (Palette::textMuted);
-        g.drawFittedText ("Nivelador bidireccional transparente en tiempo real con lookahead PDC, sin compresion ni saturacion.",
-                          mPad.removeFromTop (44), juce::Justification::topLeft, 3);
-
-        mPad.removeFromTop (10);
-        auto creditBox = mPad.removeFromTop (84).toFloat();
-        g.setColour (Palette::bgWell);
-        g.fillRoundedRectangle (creditBox, 8.0f);
-        g.setColour (Palette::borderDark);
-        g.drawRoundedRectangle (creditBox, 8.0f, 1.0f);
-
-        auto cPad = creditBox.toNearestInt().reduced (14, 10);
-        g.setFont (juce::Font (juce::FontOptions (10.5f)));
-        g.setColour (Palette::textMuted);
-        g.drawText ("CREDITOS Y LICENCIA", cPad.removeFromTop (16), juce::Justification::left);
-
-        g.setFont (juce::Font (juce::FontOptions (13.5f).withStyle ("Bold")));
-        g.setColour (Palette::textMain);
-        g.drawText ("Creado por Anderson El Lobo Alvarez", cPad.removeFromTop (20), juce::Justification::left);
-
-        g.setFont (juce::Font (juce::FontOptions (12.0f).withStyle ("Bold")));
-        g.setColour (Palette::cyanLight);
-        g.drawText ("LM Studio" + dotSep() + "Todos los derechos reservados.", cPad.removeFromTop (18), juce::Justification::left);
+        g.setFont (font (11.5f));
+        g.drawText (names[i], r.removeFromTop (15), juce::Justification::centredLeft);
+        g.setColour (i >= 3 ? Palette::amber : Palette::textMain);
+        g.setFont (font (14.0f, true));
+        g.drawText (values[i], r.removeFromTop (19), juce::Justification::centredLeft);
     }
 }
