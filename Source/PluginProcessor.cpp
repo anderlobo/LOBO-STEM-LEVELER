@@ -255,13 +255,13 @@ void StemLevelerAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
     if (numSamples == 0 || delayBuffer.getNumSamples() == 0)
         return;
 
-    const int modeParam   = static_cast<int> (std::lround (*apvts.getRawParameterValue ("mode")));
-    const float targetDb  = *apvts.getRawParameterValue ("targetDb");
-    const float smoothMs  = *apvts.getRawParameterValue ("smoothMs");
-    const float floorDb   = *apvts.getRawParameterValue ("floorDb");
-    const float maxRange  = *apvts.getRawParameterValue ("maxRangeDb");
-    const float trimDb    = *apvts.getRawParameterValue ("trimDb");
-    const bool bypassAb   = (*apvts.getRawParameterValue ("bypassAb") > 0.5f);
+    const int modeParam   = static_cast<int> (std::lround (apvts.getRawParameterValue ("mode")->load()));
+    const float targetDb  = apvts.getRawParameterValue ("targetDb")->load();
+    const float smoothMs  = apvts.getRawParameterValue ("smoothMs")->load();
+    const float floorDb   = apvts.getRawParameterValue ("floorDb")->load();
+    const float maxRange  = apvts.getRawParameterValue ("maxRangeDb")->load();
+    const float trimDb    = apvts.getRawParameterValue ("trimDb")->load();
+    const bool bypassAb   = (apvts.getRawParameterValue ("bypassAb")->load() > 0.5f);
 
     const int cat = detectedCategory.load();
     const bool usePeak = (modeParam == 1) || (modeParam == 0 && (cat == 1 || cat == 0));

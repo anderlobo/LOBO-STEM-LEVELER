@@ -158,8 +158,8 @@ StemLevelerAudioProcessorEditor::~StemLevelerAudioProcessorEditor()
 
 void StemLevelerAudioProcessorEditor::updateButtonStyles()
 {
-    const int modeVal = static_cast<int> (std::lround (*audioProcessor.apvts.getRawParameterValue ("mode")));
-    const bool bypass = (*audioProcessor.apvts.getRawParameterValue ("bypassAb") > 0.5f);
+    const int modeVal = static_cast<int> (std::lround (audioProcessor.apvts.getRawParameterValue ("mode")->load()));
+    const bool bypass = (audioProcessor.apvts.getRawParameterValue ("bypassAb")->load() > 0.5f);
 
     auto styleToggle = [] (juce::TextButton& b, bool active, juce::Colour activeBg, juce::Colour activeTxt)
     {
@@ -345,10 +345,10 @@ void StemLevelerAudioProcessorEditor::paint (juce::Graphics& g)
         g.setColour (Palette::amber);
         g.drawText ("Curva Gain Ride", displayBounds.getX() + 150, displayBounds.getY() + 5, 130, 16, juce::Justification::left);
 
-        const float targetDb  = *audioProcessor.apvts.getRawParameterValue ("targetDb");
-        const float maxRange  = *audioProcessor.apvts.getRawParameterValue ("maxRangeDb");
+        const float targetDb  = audioProcessor.apvts.getRawParameterValue ("targetDb")->load();
+        const float maxRange  = audioProcessor.apvts.getRawParameterValue ("maxRangeDb")->load();
         const bool isPeakMode = (audioProcessor.activeEffectiveMode.load() == 0);
-        const bool isBypassed = (*audioProcessor.apvts.getRawParameterValue ("bypassAb") > 0.5f);
+        const bool isBypassed = (audioProcessor.apvts.getRawParameterValue ("bypassAb")->load() > 0.5f);
 
         g.setColour (juce::Colour (0x12ffffff));
         g.drawHorizontalLine (static_cast<int> (midY), static_cast<float> (waveRect.getX()), static_cast<float> (waveRect.getRight()));
@@ -404,7 +404,7 @@ void StemLevelerAudioProcessorEditor::paint (juce::Graphics& g)
         auto labelRow = inner.removeFromTop (16);
 
         const float liveGain = audioProcessor.liveGainRideDb.load();
-        const bool isBypassed = (*audioProcessor.apvts.getRawParameterValue ("bypassAb") > 0.5f);
+        const bool isBypassed = (audioProcessor.apvts.getRawParameterValue ("bypassAb")->load() > 0.5f);
 
         g.setFont (juce::Font (juce::FontOptions (11.0f).withStyle ("Bold")));
         g.setColour (Palette::textMain);
@@ -452,7 +452,7 @@ void StemLevelerAudioProcessorEditor::paint (juce::Graphics& g)
             g.fillRect (std::min (levelBar.getRight() - 2.0f, hx), levelBar.getY(), 2.0f, levelBar.getHeight());
         }
 
-        const float targetDb = *audioProcessor.apvts.getRawParameterValue ("targetDb");
+        const float targetDb = audioProcessor.apvts.getRawParameterValue ("targetDb")->load();
         const float tx = levelBar.getX() + dbToNorm (targetDb) * levelBar.getWidth();
         g.setColour (Palette::amber);
         g.drawLine (tx, levelBar.getY() - 2.0f, tx, levelBar.getBottom() + 2.0f, 1.5f);
@@ -463,7 +463,7 @@ void StemLevelerAudioProcessorEditor::paint (juce::Graphics& g)
         g.setColour (juce::Colour (0x33ffffff));
         g.fillRect (centerX - 0.5f, rideBar.getY(), 1.0f, rideBar.getHeight());
 
-        const float maxRange = std::max (3.0f, *audioProcessor.apvts.getRawParameterValue ("maxRangeDb"));
+        const float maxRange = std::max (3.0f, audioProcessor.apvts.getRawParameterValue ("maxRangeDb")->load());
         const float rideNorm = juce::jlimit (-1.0f, 1.0f, (isBypassed ? 0.0f : liveGain) / maxRange);
         const float rw = std::abs (rideNorm) * (rideBar.getWidth() * 0.5f);
         if (rw > 0.5f)
@@ -552,11 +552,11 @@ void StemLevelerAudioProcessorEditor::paint (juce::Graphics& g)
 
         ctrlInner.removeFromTop (10);
 
-        const float targetDb  = *audioProcessor.apvts.getRawParameterValue ("targetDb");
-        const float smoothMs  = *audioProcessor.apvts.getRawParameterValue ("smoothMs");
-        const float floorDb   = *audioProcessor.apvts.getRawParameterValue ("floorDb");
-        const float maxRange  = *audioProcessor.apvts.getRawParameterValue ("maxRangeDb");
-        const float trimDb    = *audioProcessor.apvts.getRawParameterValue ("trimDb");
+        const float targetDb  = audioProcessor.apvts.getRawParameterValue ("targetDb")->load();
+        const float smoothMs  = audioProcessor.apvts.getRawParameterValue ("smoothMs")->load();
+        const float floorDb   = audioProcessor.apvts.getRawParameterValue ("floorDb")->load();
+        const float maxRange  = audioProcessor.apvts.getRawParameterValue ("maxRangeDb")->load();
+        const float trimDb    = audioProcessor.apvts.getRawParameterValue ("trimDb")->load();
         const bool isPeakMode = (audioProcessor.activeEffectiveMode.load() == 0);
 
         struct CardInfo { juce::String name; juce::String val; juce::Colour valCol; juce::String hint; };
