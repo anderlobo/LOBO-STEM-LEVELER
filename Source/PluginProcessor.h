@@ -26,6 +26,7 @@ public:
    #endif
 
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    void reset() override;
     void processBlockBypassed (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
     juce::AudioProcessorEditor* createEditor() override;
@@ -94,6 +95,8 @@ private:
     // --- Retardo: el lookahead mide exactamente kLookHops tramos
     static constexpr int kLookHops = 32;
     static constexpr int kSmoothHops = kLookHops - 1; // media de la ganancia; cabe entera en el lookahead
+    static constexpr int kAcquireHops = 320;          // 0.8 s de audio activo
+    static constexpr float kAcquireTau = 0.06f;       // segundos
     static constexpr int kRing = 256;                 // potencia de 2
     int hopSamples = 110;
     int lookaheadSamples = 3520;
@@ -114,6 +117,8 @@ private:
     float phraseGainDb = 0.0f; // ganancia de la ultima frase, para recuperarla tras una pausa
     bool resting = false;
     int silentHops = 0;
+    int acquireHops = 0;       // tramos con voz que quedan de enganche rapido (inicio o tras una pausa)
+    bool wasPlaying = false;
     float refLevelDb = -120.0f;
     float smoothedGainDb = 0.0f;
     float gainNow = 1.0f;

@@ -102,6 +102,8 @@ void StemLevelerAudioProcessor::prepareToPlay (double sampleRate, int samplesPer
     phraseGainDb = 0.0f;
     resting = false;
     silentHops = 0;
+    acquireHops = kAcquireHops;
+    wasPlaying = false;
     refLevelDb = -120.0f;
     smoothedGainDb = 0.0f;
     gainNow = 1.0f;
@@ -121,6 +123,11 @@ void StemLevelerAudioProcessor::prepareToPlay (double sampleRate, int samplesPer
     clearDetector();
     clearMeterState();
     clearMeterDisplay();
+}
+
+void StemLevelerAudioProcessor::reset()
+{
+    acquireHops = kAcquireHops;
 }
 
 void StemLevelerAudioProcessor::releaseResources()
@@ -390,15 +397,20 @@ void StemLevelerAudioProcessor::finishHop (const Settings& s)
         }
         if (wanted > rideDb && ! fading && ! residue)
         {
-            const float tau = s.smoothMs * 0.0025f; // 220 ms -> 0.55 s
+            // Al empezar o tras una pausa se engancha rapido: la primera palabra ya sale a su nivel.
+            // Dentro de la frase sube despacio, para respetar la dinamica.
+            const float slow = s.smoothMs * 0.0025f; // 220 ms -> 0.55 s
+            const float tau = acquireHops > 0 ? juce::jmin (kAcquireTau, slow) : slow;
             rideDb += (wanted - rideDb) * (1.0f - std::exp (-hopSec / tau));
         }
+        if (acquireHops > 0) --acquireHops;
     }
     else if (++silentHops * hopSec > 1.2f && rideDb > 0.0f)
     {
         // Pausa larga: se quita el realce para no levantar el ruido de fondo
         if (! resting) phraseGainDb = rideDb;
         resting = true;
+        acquireHops = kAcquireHops;
         rideDb *= std::exp (-hopSec / 0.4f);
     }
 
@@ -455,6 +467,15 @@ void StemLevelerAudioProcessor::processInternal (juce::AudioBuffer<float>& buffe
 
     if (meterResetPending.exchange (false)) clearMeterState();
     if (reanalysisPending.exchange (false)) clearDetector();
+
+    // Al darle a play se vuelve a enganchar rapido con lo primero que suene
+    if (auto* head = getPlayHead())
+        if (const auto pos = head->getPosition())
+        {
+            const bool playing = pos->getIsPlaying();
+            if (playing && ! wasPlaying) acquireHops = kAcquireHops;
+            wasPlaying = playing;
+        }
 
     const auto readSettings = [this]
     {
