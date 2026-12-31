@@ -45,6 +45,14 @@ namespace
         g.setColour (Palette::border);
         g.drawRoundedRectangle (r.toFloat().reduced (0.5f), 9.0f, 1.0f);
     }
+    // En el mismo orden que los ajustes
+    const char* const kCardHelp[] = {
+        "Volumen al que queda cada frase. En Auto lo decide el tipo de stem; para moverlo elige Peak o RMS.",
+        "Largo de los tramos que se nivelan. M\xc3\xa1s bajo: tramos cortos, todo m\xc3\xa1s parejo. M\xc3\xa1s alto: tramos largos, m\xc3\xa1s natural.",
+        "Lo que suena por debajo de este nivel se trata como silencio. S\xc3\xba""belo si la grabaci\xc3\xb3n tiene ruido de fondo.",
+        "Lo m\xc3\xa1ximo que puede subir o bajar una frase. Si las partes muy flojas no llegan, s\xc3\xba""belo.",
+        "Sube o baja todo el resultado por igual. El pico nunca pasa de -1 dBFS."
+    };
     const char* const kParamIds[] = { "targetDb", "smoothMs", "floorDb", "maxRangeDb", "trimDb" };
 }
 
@@ -61,6 +69,34 @@ void StemLevelerLookAndFeel::drawLinearSlider (juce::Graphics& g, int x, int y, 
     g.fillEllipse (pos - 6.0f, cy - 6.0f, 12.0f, 12.0f);
     g.setColour (col);
     g.drawEllipse (pos - 6.0f, cy - 6.0f, 12.0f, 12.0f, 1.5f);
+}
+
+static juce::TextLayout helpLayout (const juce::String& text)
+{
+    juce::AttributedString a;
+    a.setJustification (juce::Justification::topLeft);
+    a.append (text, font (13.0f), Palette::textMain);
+    juce::TextLayout t;
+    t.createLayout (a, 290.0f);
+    return t;
+}
+
+juce::Rectangle<int> StemLevelerLookAndFeel::getTooltipBounds (const juce::String& text, juce::Point<int> mouse, juce::Rectangle<int> parent)
+{
+    const auto t = helpLayout (text);
+    const int w = juce::roundToInt (std::ceil (t.getWidth())) + 22, h = juce::roundToInt (std::ceil (t.getHeight())) + 16;
+    const int x = mouse.x > parent.getCentreX() ? mouse.x - w - 10 : mouse.x + 14;
+    const int y = mouse.y > parent.getCentreY() ? mouse.y - h - 10 : mouse.y + 18;
+    return juce::Rectangle<int> (x, y, w, h).constrainedWithin (parent.reduced (6));
+}
+
+void StemLevelerLookAndFeel::drawTooltip (juce::Graphics& g, const juce::String& text, int w, int h)
+{
+    const auto r = juce::Rectangle<int> (w, h).toFloat();
+    g.fillAll (Palette::bgPanel);
+    g.setColour (Palette::cyanDark);
+    g.drawRect (r, 1.0f);
+    helpLayout (text).draw (g, r.reduced (11.0f, 8.0f));
 }
 
 //==============================================================================
@@ -237,12 +273,18 @@ InfoOverlay::InfoOverlay()
     addAndMakeVisible (close);
     close.setColour (juce::TextButton::buttonColourId, Palette::bgPanel);
     close.onClick = [this] { setVisible (false); };
+    addAndMakeVisible (help);
+    help.setButtonText (utf ("Mostrar ayudas al pasar el mouse"));
+    help.setColour (juce::ToggleButton::textColourId, Palette::textMain);
+    help.setColour (juce::ToggleButton::tickColourId, Palette::cyanLight);
+    help.setColour (juce::ToggleButton::tickDisabledColourId, Palette::textMuted);
 }
 
 void InfoOverlay::resized()
 {
     const auto b = box();
     close.setBounds (b.getRight() - 98, b.getBottom() - 44, 80, 28);
+    help.setBounds (b.getX() + 16, b.getBottom() - 44, 290, 28);
 }
 
 void InfoOverlay::paint (juce::Graphics& g)
@@ -304,6 +346,30 @@ StemLevelerAudioProcessorEditor::StemLevelerAudioProcessorEditor (StemLevelerAud
     }
 
     addChildComponent (info);
+    const bool helpOn = StemLevelerAudioProcessor::loadHelpEnabled();
+    info.help.setToggleState (helpOn, juce::dontSendNotification);
+    helpWindow.setOn (helpOn);
+    info.help.onClick = [this]
+    {
+        const bool on = info.help.getToggleState();
+        StemLevelerAudioProcessor::saveHelpEnabled (on);
+        helpWindow.setOn (on);
+    };
+
+    waves.setTooltip (utf ("Arriba el original, abajo el nivelado. La l\xc3\xadnea naranja es la ganancia: en el centro no cambia nada, arriba sube y abajo baja. Haz clic para saltar a ese punto, o suelta aqu\xc3\xad otro audio."));
+    dragPad.setTooltip (utf ("Arrastra este recuadro a la playlist para poner el WAV nivelado. Tu archivo original no se toca."));
+    loadBtn.setTooltip (utf ("Busca un audio en tu computadora. Tambi\xc3\xa9n puedes soltarlo directamente en la ventana."));
+    restoreBtn.setTooltip (utf ("Vuelve a poner todos los ajustes de f\xc3\xa1""brica. No quita el audio cargado."));
+    infoBtn.setTooltip (utf ("Cr\xc3\xa9""ditos, y activar o desactivar estas ayudas."));
+    playBtn.setTooltip (utf ("Escucha el audio aqu\xc3\xad, antes de llevarlo a la playlist. No suena al exportar la canci\xc3\xb3n."));
+    originalBtn.setTooltip (utf ("Escucha el audio como lo cargaste. Puedes cambiar mientras suena."));
+    leveledBtn.setTooltip (utf ("Escucha el resultado nivelado. Puedes cambiar mientras suena."));
+    saveBtn.setTooltip (utf ("Guarda el WAV nivelado en Documentos, carpeta LOBO STEM LEVELER, y la abre."));
+    autoBtn.setTooltip (utf ("Detecta el tipo de stem y elige el nivel: voz a -6 dB de pico, lo dem\xc3\xa1s a -18 dB RMS."));
+    peakBtn.setTooltip (utf ("Nivela seg\xc3\xban los picos de cada frase. Va bien en voces. T\xc3\xba eliges el objetivo."));
+    rmsBtn.setTooltip (utf ("Nivela seg\xc3\xban la energ\xc3\xad""a media, m\xc3\xa1s cercana al volumen que se oye. T\xc3\xba eliges el objetivo."));
+    for (int i = 0; i < kCards; ++i)
+        sliders[i].setTooltip (utf (kCardHelp[i]) + utf (" Doble clic: valor de f\xc3\xa1""brica."));
     setResizable (true, true);
     setResizeLimits (820, 600, 1500, 1050);
     setSize (960, 680);
@@ -345,6 +411,19 @@ void StemLevelerAudioProcessorEditor::filesDropped (const juce::StringArray& fil
 {
     waves.setDropHover (false);
     if (files.size() > 0) proc.loadFile (juce::File (files[0]));
+}
+
+juce::String StemLevelerAudioProcessorEditor::getTooltip()
+{
+    const auto m = getMouseXYRelative();
+    for (int i = 0; i < kCards; ++i)
+        if (cards[i].contains (m)) return sliders[i].getTooltip();
+    if (stats[0].contains (m)) return utf ("Pico y volumen medio del audio que cargaste.");
+    if (stats[1].contains (m)) return utf ("Pico y volumen medio del resultado. El pico nunca pasa de -1 dBFS.");
+    if (stats[2].contains (m)) return utf ("Cu\xc3\xa1nto baj\xc3\xb3 y subi\xc3\xb3 la ganancia, y en cu\xc3\xa1ntos tramos se nivel\xc3\xb3 el audio.");
+    if (view.source != nullptr && badge.contains (m))
+        return utf ("Tipo de stem detectado y nivel que se est\xc3\xa1 usando. Si no acert\xc3\xb3, elige Peak o RMS.");
+    return {};
 }
 
 void StemLevelerAudioProcessorEditor::chooseFile()
@@ -425,6 +504,7 @@ void StemLevelerAudioProcessorEditor::resized()
     header.removeFromRight (8);
     loadBtn.setBounds (header.removeFromRight (110).reduced (0, 5));
 
+    badge = { 236, 21, juce::jmin (260, loadBtn.getX() - 250), 26 };
     area.removeFromTop (10);
     controls = area.removeFromBottom (148);
     area.removeFromBottom (10);
@@ -490,7 +570,6 @@ void StemLevelerAudioProcessorEditor::paint (juce::Graphics& g)
         static const char* const names[] = { "Silencio", "Voz", "Bater\xc3\xad""a / Percusi\xc3\xb3n", "Bajo", "Instrumento" };
         const auto text = utf (names[juce::jlimit (0, 4, cat)]) + dotSep() + (peak ? "Peak " : "RMS ")
                         + juce::String (leveler::effectiveTarget (s, cat), 0) + " dB";
-        const juce::Rectangle<int> badge (236, 21, juce::jmin (260, loadBtn.getX() - 250), 26);
         panel (g, badge, Palette::bgWell);
         g.setColour (Palette::emerald);
         g.fillEllipse (static_cast<float> (badge.getX() + 10), static_cast<float> (badge.getCentreY()) - 3.5f, 7.0f, 7.0f);

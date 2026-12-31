@@ -292,8 +292,11 @@ bool process (const juce::AudioBuffer<float>& in, double sampleRate, const Setti
             float top = 0.0f;
             for (int i = p.start; i < p.end; ++i) top = std::max (top, localPeak[at (i)]);
 
-            // Restos sueltos (respiraciones, chasquidos) no se miden: siguen a la frase vecina
-            if (ampToDb (top) < ref - 20.0f || p.end - p.start < 80) { p.own = false; continue; }
+            // Restos sueltos (respiraciones, chasquidos) siguen a la frase vecina. Un tramo flojo pero
+            // largo no es un resto: es una estrofa cantada bajito, y tambien se nivela
+            const int length = p.end - p.start;
+            const float below = ref - ampToDb (top);
+            p.own = length >= 80 && (below <= 20.0f || (length >= 400 && below <= 27.0f));
 
             const float gate = top * 0.126f; // -18 dB: las colas no bajan la medida
             double sum = 0.0;
@@ -314,15 +317,18 @@ bool process (const juce::AudioBuffer<float>& in, double sampleRate, const Setti
         {
             if (phrases[i].own) continue;
             int bestGap = std::numeric_limits<int>::max();
+            float neighbour = 0.0f;
             for (int dir : { 1, -1 }) // a igual distancia, manda la que viene despues
                 for (auto j = static_cast<std::ptrdiff_t> (i) + dir; j >= 0 && j < static_cast<std::ptrdiff_t> (phrases.size()); j += dir)
                 {
                     const auto& q = phrases[static_cast<size_t> (j)];
                     if (! q.own) continue;
                     const int gap = dir > 0 ? q.start - phrases[i].end : phrases[i].start - q.end;
-                    if (gap < bestGap) { bestGap = gap; phrases[i].gain = q.gain; }
+                    if (gap < bestGap) { bestGap = gap; neighbour = q.gain; }
                     break;
                 }
+            // Un grito corto nunca sale mas alto que el objetivo por estar junto a una frase floja
+            phrases[i].gain = juce::jmin (phrases[i].gain, neighbour);
         }
 
         // 4) El cambio de ganancia ocurre en la pausa y termina antes de que entre la frase
@@ -334,10 +340,30 @@ bool process (const juce::AudioBuffer<float>& in, double sampleRate, const Setti
             const int gap = b.start - a.end;
             int to = b.start - 2;
             int from = to - juce::jmin (gap - 2, 120);
-            if (gap < 24) // frase partida: cruce suave de 250 ms en el valle
+            if (gap < 24)
             {
-                from = (a.end + b.start) / 2 - 50;
-                to = from + 100;
+                // Frase partida. En un hueco entre palabras bastan 250 ms; si es una nota sostenida
+                // no hay donde esconder el cambio, y se reparte hasta en 1 s
+                const int centre = (a.end + b.start) / 2;
+                const auto loudest = [&] (int x, int y)
+                {
+                    float m = -120.0f;
+                    for (int k = juce::jmax (0, x); k < juce::jmin (n, y); ++k) m = std::max (m, envDb[at (k)]);
+                    return m;
+                };
+                const float valley = envDb[at (juce::jlimit (0, n - 1, centre))];
+                const float depth = juce::jmin (loudest (centre - 80, centre), loudest (centre, centre + 80)) - valley;
+                const int radius = juce::roundToInt (juce::jmap (juce::jlimit (2.0f, 7.0f, depth), 2.0f, 7.0f, 200.0f, 50.0f));
+                const int half = juce::jmin (radius, (a.end - a.start) / 3, (b.end - b.start) / 3);
+                // Se carga hacia el lado flojo: asi la ganancia alta nunca pisa el final del lado fuerte
+                const int shift = b.gain > a.gain ? half / 2 : -half / 2;
+                from = centre - half + shift;
+                to = centre + half + shift;
+            }
+            else if (b.gain < a.gain) // si toca bajar, se baja al empezar la pausa: menos ruido de fondo
+            {
+                from = a.end + juce::jmin (16, gap / 4);
+                to = juce::jmin (b.start - 2, from + 120);
             }
             from = juce::jlimit (0, n, from);
             to = juce::jlimit (from, n, to);

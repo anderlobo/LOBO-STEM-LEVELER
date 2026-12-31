@@ -152,6 +152,17 @@ void StemLevelerAudioProcessor::loadFile (const juce::File& f)
 
 void StemLevelerAudioProcessor::timerCallback()
 {
+    // Libera el resultado anterior cuando ya no suena
+    LeveledPtr done; // se destruye al salir, con el candado ya suelto
+    {
+        const juce::SpinLock::ScopedLockType sl (playLock);
+        if (playPrevious != nullptr && (swapFade <= 0.0f || ! playing.load()))
+        {
+            swapFade = 0.0f;
+            playPrevious.swap (done);
+        }
+    }
+
     // Un ajuste cambio y ya se quedo quieto: se vuelve a nivelar solo, sin recargar el archivo
     const auto now = getSettings();
     const bool still = now == lastSeen;
@@ -213,6 +224,7 @@ void StemLevelerAudioProcessor::publish (SourcePtr s, LeveledPtr l)
         leveled = l;
         error.clear();
     }
+    LeveledPtr retired;
     {
         const juce::SpinLock::ScopedLockType sl (playLock);
         if (playSource != s)
@@ -223,8 +235,14 @@ void StemLevelerAudioProcessor::publish (SourcePtr s, LeveledPtr l)
             seekSeconds.store (-1.0);
             positionSeconds.store (0.0);
         }
+        const bool sameAudio = playSource == s;
         playSource.swap (s);
         playLeveled.swap (l);
+        // Ahora l tiene el resultado que sonaba
+        const bool cross = sameAudio && l != nullptr && playing.load();
+        swapFade = cross ? 1.0f : 0.0f;
+        playPrevious.swap (retired);
+        if (cross) playPrevious.swap (l);
     }
     ++revision; // lo anterior se libera aqui, nunca en el hilo de audio
 }
@@ -294,6 +312,20 @@ void StemLevelerAudioProcessor::doLevel()
 juce::File StemLevelerAudioProcessor::getExportFolder()
 {
     return juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("LOBO STEM LEVELER");
+}
+
+static juce::File helpFlagFile()
+{
+    return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
+        .getChildFile ("LOBO STEM LEVELER").getChildFile ("sin-ayudas.txt");
+}
+
+bool StemLevelerAudioProcessor::loadHelpEnabled() { return ! helpFlagFile().existsAsFile(); }
+
+void StemLevelerAudioProcessor::saveHelpEnabled (bool on)
+{
+    if (on) helpFlagFile().deleteFile();
+    else    helpFlagFile().create();
 }
 
 juce::File StemLevelerAudioProcessor::exportLeveled()
@@ -399,10 +431,13 @@ void StemLevelerAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
         for (int c = 0; c < channels; ++c)
         {
             const float a = originalFade > 0.0f ? readAt (original, c, readPos) : 0.0f;
-            const float b = originalFade < 1.0f ? readAt (processed, c, readPos) : 0.0f;
+            float b = originalFade < 1.0f ? readAt (processed, c, readPos) : 0.0f;
+            if (swapFade > 0.0f)
+                b += (readAt (playPrevious->result.audio, c, readPos) - b) * swapFade;
             buffer.addSample (c, i, playFade * (b + (a - b) * originalFade));
         }
 
+        swapFade = juce::jmax (0.0f, swapFade - step * 0.25f);
         readPos += inc;
         if (readPos >= original.getNumSamples())
         {

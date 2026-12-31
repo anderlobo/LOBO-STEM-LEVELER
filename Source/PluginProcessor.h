@@ -60,6 +60,10 @@ public:
     juce::File exportLeveled();
     static juce::File getExportFolder();
 
+    // Ayudas del mouse: preferencia del usuario, comun a todas las ventanas y proyectos
+    static bool loadHelpEnabled();
+    static void saveHelpEnabled (bool);
+
     void setPlaying (bool);
     bool isPlaying() const { return playing.load(); }
     void seek (double seconds);
@@ -128,7 +132,8 @@ private:
     // Escucha de prueba. El hilo de audio solo lee estos punteros con playLock tomado
     juce::SpinLock playLock;
     SourcePtr playSource;
-    LeveledPtr playLeveled;
+    LeveledPtr playLeveled, playPrevious; // al renivelar mientras suena se cruza del anterior al nuevo
+    float swapFade = 0.0f;                // 1 = anterior, 0 = nuevo
     std::atomic<bool> playing { false }, listenOriginal { false };
     std::atomic<double> positionSeconds { 0.0 }, seekSeconds { -1.0 };
     double hostRate = 44100.0;
