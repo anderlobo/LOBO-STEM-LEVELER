@@ -53,7 +53,15 @@ public:
     bool isBusy() const { return busy.load(); }
     bool isReady() const; // hay resultado y corresponde a los ajustes actuales
 
-    leveler::Settings getSettings() const;
+    leveler::Settings getSettings() const; // ajustes y correcciones
+
+    // Correcciones a mano sobre el stem cargado
+    leveler::Edits getEdits() const;
+    void setEdits (const leveler::Edits&); // un paso de deshacer
+    void undo();
+    void redo();
+    bool canUndo() const;
+    bool canRedo() const;
     void restoreDefaults();
 
     // Escribe el WAV nivelado (una vez por resultado) y devuelve el archivo; vacio si falla
@@ -103,6 +111,9 @@ private:
     void doLevel();
     void setError (const juce::String&);
     void publish (SourcePtr, LeveledPtr);
+    static juce::String editsToText (const leveler::Edits&);
+    static leveler::Edits editsFromText (const juce::String&);
+    void loadFile (const juce::File&, const leveler::Edits&);
 
     std::atomic<float>* pMode = nullptr;
     std::atomic<float>* pTarget = nullptr;
@@ -116,6 +127,7 @@ private:
     // Pedidos al hilo de trabajo
     juce::CriticalSection requestLock;
     juce::File requestedFile;
+    leveler::Edits requestedEdits;
     std::atomic<bool> loadRequested { false }, levelRequested { false }, busy { false };
     leveler::Settings lastSeen;
 
@@ -124,6 +136,8 @@ private:
     SourcePtr source;
     LeveledPtr leveled;
     juce::String error;
+    leveler::Edits edits; // siempre las del stem publicado
+    std::vector<leveler::Edits> undoStack, redoStack;
     juce::File wantedFile; // lo que se guarda con el proyecto, aunque aun este cargando
     std::atomic<int> revision { 0 };
     juce::File exported;

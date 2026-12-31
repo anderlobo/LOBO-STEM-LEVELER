@@ -15,6 +15,7 @@ namespace Palette
     const juce::Colour red        { 0xffef4444 };
     const juce::Colour textMain   { 0xfff4f4f5 };
     const juce::Colour textMuted  { 0xffa1a1aa };
+    const juce::Colour edit       { 0xffec4899 };
     const juce::Colour waveGrey   { 0xff94a3b8 };
 }
 
@@ -32,6 +33,11 @@ namespace
     {
         if (db <= -115.0f) return "-inf";
         return juce::String (db > 0.04f ? "+" : "") + juce::String (db, 1);
+    }
+    juce::String exactTime (double s) // minutos:segundos.milesimas
+    {
+        const int ms = juce::roundToInt (s * 1000.0);
+        return juce::String (ms / 60000) + ":" + juce::String (ms / 1000 % 60).paddedLeft ('0', 2) + "." + juce::String (ms % 1000).paddedLeft ('0', 3);
     }
     juce::String timeText (double s)
     {
@@ -100,28 +106,145 @@ void StemLevelerLookAndFeel::drawTooltip (juce::Graphics& g, const juce::String&
 }
 
 //==============================================================================
+void HistoryButton::paintButton (juce::Graphics& g, bool over, bool down)
+{
+    const auto r = getLocalBounds().toFloat().reduced (0.5f);
+    g.setColour (Palette::bgWell.brighter (down ? 0.25f : over && isEnabled() ? 0.12f : 0.0f));
+    g.fillRoundedRectangle (r, 5.0f);
+    g.setColour (juce::Colour (0xff8a8f98).withAlpha (isEnabled() ? 1.0f : 0.35f));
+    g.drawRoundedRectangle (r, 5.0f, 1.0f);
+
+    // Flecha curva hacia la izquierda; la de rehacer es su espejo
+    juce::Path p, head;
+    p.startNewSubPath (-6.0f, -2.0f);
+    p.lineTo (1.5f, -2.0f);
+    p.cubicTo (8.0f, -2.0f, 8.0f, 6.0f, 1.5f, 6.0f);
+    p.lineTo (-2.0f, 6.0f);
+    head.addTriangle (-9.5f, -2.0f, -4.5f, -6.0f, -4.5f, 2.0f);
+    const auto t = juce::AffineTransform::scale (right ? -1.0f : 1.0f, 1.0f).translated (r.getCentreX(), r.getCentreY() - 1.0f);
+    g.setColour (Palette::textMain.withAlpha (isEnabled() ? 1.0f : 0.3f));
+    g.strokePath (p, juce::PathStrokeType (1.8f), t);
+    g.fillPath (head, t);
+}
+
+//==============================================================================
+WaveView::WaveView (StemLevelerAudioProcessor& p) : proc (p)
+{
+    addChildComponent (scroll);
+    scroll.setAutoHide (false);
+    scroll.setColour (juce::ScrollBar::thumbColourId, Palette::textMuted.withAlpha (0.6f));
+    scroll.setWantsKeyboardFocus (false);
+    scroll.addListener (this);
+}
+
+void WaveView::setView (const StemLevelerAudioProcessor::View& v)
+{
+    const bool newAudio = v.source != view.source;
+    view = v;
+    if (newAudio)
+    {
+        drag = Drag::none;
+        shown = proc.getEdits();
+        select ({});
+        zoomAll();
+    }
+    if (drag == Drag::none) shown = proc.getEdits();
+    repaint();
+}
+
+void WaveView::editsChanged()
+{
+    drag = Drag::none;
+    shown = proc.getEdits();
+    repaint();
+    if (onChange) onChange();
+}
+
+void WaveView::select (Range r)
+{
+    selection = r;
+    repaint();
+    if (onChange) onChange();
+}
+
+//==============================================================================
+// Geometria
 juce::Rectangle<int> WaveView::lane (int index) const
 {
     auto r = getLocalBounds().reduced (10, 8);
+    r.removeFromBottom (8); // sitio de la barra de desplazamiento
     const int h = (r.getHeight() - 6) / 2;
     return index == 0 ? r.removeFromTop (h) : r.removeFromBottom (h);
 }
 
-int WaveView::playheadX() const
+float WaveView::xOf (double s) const
 {
-    if (view.source == nullptr) return -1;
     const auto r = lane (0);
-    return r.getX() + juce::roundToInt (juce::jlimit (0.0, 1.0, proc.getPosition() / view.source->seconds()) * (r.getWidth() - 1));
+    return static_cast<float> (r.getX() + (s - viewStart) / viewLength * r.getWidth());
+}
+
+double WaveView::timeAt (float x) const
+{
+    const auto r = lane (0);
+    return juce::jlimit (0.0, duration(), viewStart + (static_cast<double> (x) - r.getX()) / juce::jmax (1, r.getWidth()) * viewLength);
+}
+
+void WaveView::resized()
+{
+    auto r = getLocalBounds().reduced (10, 4);
+    scroll.setBounds (r.removeFromBottom (8));
+}
+
+void WaveView::showRange (double start, double length)
+{
+    const double d = duration();
+    viewLength = juce::jlimit (juce::jmin (d, 0.05), d, length);
+    viewStart = juce::jlimit (0.0, d - viewLength, start);
+    scroll.setRangeLimits (0.0, d, juce::dontSendNotification);
+    scroll.setCurrentRange (viewStart, viewLength, juce::dontSendNotification);
+    scroll.setVisible (viewLength < d * 0.999);
+    lastX = -1;
+    repaint();
+}
+
+void WaveView::zoomAll() { showRange (0.0, duration()); }
+
+void WaveView::zoom (double factor, double around)
+{
+    if (! hasAudio()) return;
+    const double pos = (around - viewStart) / viewLength;
+    const double length = juce::jlimit (juce::jmin (duration(), 0.05), duration(), viewLength / factor);
+    showRange (around - pos * length, length);
+}
+
+void WaveView::scrollBarMoved (juce::ScrollBar*, double start) { showRange (start, viewLength); }
+
+void WaveView::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
+{
+    if (! hasAudio() || drag != Drag::none) return;
+    const bool sideways = e.mods.isShiftDown() || std::abs (w.deltaX) > std::abs (w.deltaY);
+    const double d = std::abs (w.deltaX) > std::abs (w.deltaY) ? w.deltaX : w.deltaY;
+    if (sideways) showRange (viewStart - d * viewLength * 0.6, viewLength);
+    else          zoom (std::pow (2.0, d * 2.5), timeAt (e.position.x));
 }
 
 void WaveView::refreshPlayhead()
 {
-    const int x = playheadX();
-    if (x != lastX)
+    if (view.source != nullptr)
     {
-        repaint (lastX - 2, 0, 5, getHeight());
-        repaint (x - 2, 0, 5, getHeight());
-        lastX = x;
+        const double t = proc.getPosition();
+        // Con zoom, la vista pasa pagina siguiendo la escucha (salvo si estas editando)
+        if (proc.isPlaying() && drag == Drag::none && viewLength < duration() * 0.999
+            && (t > viewStart + viewLength || t < viewStart))
+            showRange (t, viewLength);
+
+        const int x = juce::roundToInt (xOf (t));
+        if (x != lastX)
+        {
+            repaint (lastX - 2, 0, 5, getHeight());
+            repaint (x - 2, 0, 5, getHeight());
+            lastX = x;
+        }
     }
     if (lastOriginal != proc.isListeningOriginal())
     {
@@ -130,29 +253,239 @@ void WaveView::refreshPlayhead()
     }
 }
 
-void WaveView::jumpTo (const juce::MouseEvent& e)
+//==============================================================================
+// Correccion a mano
+float WaveView::requestedDb (double t) const
 {
-    if (view.source == nullptr) return;
-    const auto r = lane (0);
-    const double t = juce::jlimit (0.0, 0.999, static_cast<double> (e.x - r.getX()) / juce::jmax (1, r.getWidth()));
-    proc.seek (t * view.source->seconds());
-    refreshPlayhead();
+    const auto& r = view.leveled->result;
+    if (r.autoDb.empty()) return 0.0f;
+    const auto i = static_cast<size_t> (juce::jlimit (0.0, static_cast<double> (r.autoDb.size() - 1), t / r.hopSeconds));
+    return r.autoDb[i] + leveler::editAt (shown, t);
 }
 
-void WaveView::paintLane (juce::Graphics& g, juce::Rectangle<int> r, const std::vector<float>& wave,
+float WaveView::lineYAt (double t) const
+{
+    const auto r = lane (1);
+    return juce::jlimit (static_cast<float> (r.getY() + 2), static_cast<float> (r.getBottom() - 2),
+                         static_cast<float> (r.getCentreY()) - requestedDb (t) * gainScale());
+}
+
+bool WaveView::nearLine (juce::Point<float> p) const
+{
+    if (! hasAudio() || ! lane (1).toFloat().expanded (0.0f, 4.0f).contains (p)) return false;
+    float best = 1.0e9f;
+    for (float dx = -2.0f; dx <= 2.0f; dx += 1.0f) best = juce::jmin (best, std::abs (p.y - lineYAt (timeAt (p.x + dx))));
+    return best <= 6.0f;
+}
+
+WaveView::Edge WaveView::edgeNear (juce::Point<float> p) const
+{
+    Edge best;
+    float dist = 5.0f;
+    const auto test = [&] (Range r, bool sel)
+    {
+        for (const bool start : { true, false })
+        {
+            const float d = std::abs (p.x - xOf (start ? r.start : r.end));
+            if (d < dist)
+            {
+                dist = d;
+                best = { true, start, sel, r, start ? r.end : r.start };
+            }
+        }
+    };
+    if (! hasAudio() || p.y < static_cast<float> (lane (0).getY()) || p.y > static_cast<float> (lane (1).getBottom())) return best;
+    if (selection.valid()) test (selection, true);
+    if (p.y >= static_cast<float> (lane (1).getY()))
+        for (const auto& e : shown) test ({ e.start, e.end }, false);
+    return best;
+}
+
+WaveView::Range WaveView::rangeForLine (double t) const
+{
+    if (selection.valid() && t >= selection.start && t <= selection.end) return selection;
+    for (const auto& e : shown)
+        if (t >= e.start && t <= e.end) return { e.start, e.end };
+
+    // Sin nada marcado: la frase automatica bajo el mouse (o la mas cercana)
+    Range best;
+    double dist = 1.0e9;
+    for (const auto& s : view.leveled->result.spans)
+    {
+        const double d = t < s.start ? s.start - t : (t > s.end ? t - s.end : 0.0);
+        if (d < dist && s.end - s.start >= leveler::kMinEdit) { dist = d; best = { s.start, s.end }; }
+    }
+    return best;
+}
+
+bool WaveView::selectionDb (float& db) const
+{
+    const auto r = selection;
+    db = 0.0f;
+    double covered = 0.0;
+    bool first = true;
+    for (const auto& e : shown)
+    {
+        const double a = juce::jmax (e.start, r.start), b = juce::jmin (e.end, r.end);
+        if (b - a < 1.0e-6) continue;
+        if (! first && std::abs (e.db - db) > 0.001f) return false;
+        db = e.db;
+        first = false;
+        covered += b - a;
+    }
+    return first || covered > (r.end - r.start) - 1.0e-4;
+}
+
+void WaveView::setSelectionDb (float db)
+{
+    if (! selection.valid()) return;
+    proc.setEdits (leveler::changeRange (proc.getEdits(), selection.start, selection.end, [db] (float) { return db; }));
+    editsChanged();
+}
+
+void WaveView::mouseMove (const juce::MouseEvent& e)
+{
+    if (! hasAudio())               setMouseCursor (juce::MouseCursor::NormalCursor);
+    else if (nearLine (e.position)) setMouseCursor (juce::MouseCursor::UpDownResizeCursor);
+    else if (edgeNear (e.position).found) setMouseCursor (juce::MouseCursor::LeftRightResizeCursor);
+    else                            setMouseCursor (juce::MouseCursor::IBeamCursor);
+}
+
+void WaveView::mouseDown (const juce::MouseEvent& e)
+{
+    drag = Drag::none;
+    moved = false;
+    if (! hasAudio() || ! e.mods.isLeftButtonDown()) return;
+
+    beforeDrag = proc.getEdits();
+    shown = beforeDrag;
+    anchor = timeAt (e.position.x);
+    lastY = e.position.y;
+    dragDb = 0.0f;
+
+    if (nearLine (e.position))
+    {
+        target = rangeForLine (anchor);
+        if (target.valid())
+        {
+            drag = Drag::line;
+            select (target);
+            return;
+        }
+    }
+    edge = edgeNear (e.position);
+    drag = edge.found ? Drag::edge : Drag::pending;
+}
+
+void WaveView::mouseDrag (const juce::MouseEvent& e)
+{
+    if (drag == Drag::none) return;
+    if (! moved && e.getDistanceFromDragStart() < 3) return;
+    moved = true;
+    const double t = timeAt (e.position.x);
+
+    if (drag == Drag::pending) drag = Drag::select;
+
+    if (drag == Drag::select)
+    {
+        const double a = juce::jmin (anchor, t), b = juce::jmax (anchor, t);
+        select (b - a >= leveler::kMinEdit ? Range { a, b } : Range());
+    }
+    else if (drag == Drag::edge)
+    {
+        const double d = duration();
+        Range r = edge.range;
+        if (edge.isStart) r.start = juce::jlimit (0.0, juce::jmax (0.0, edge.other - leveler::kMinEdit), t);
+        else              r.end   = juce::jlimit (juce::jmin (d, edge.other + leveler::kMinEdit), d, t);
+
+        // Si lo marcado es justo una correccion, se mueve el borde de la correccion
+        const leveler::Edit* hit = nullptr;
+        for (const auto& x : beforeDrag)
+            if (std::abs (x.start - edge.range.start) < 1.0e-6 && std::abs (x.end - edge.range.end) < 1.0e-6) hit = &x;
+        if (hit != nullptr)
+        {
+            const float db = hit->db;
+            shown = leveler::changeRange (beforeDrag, edge.range.start, edge.range.end, [] (float) { return 0.0f; });
+            shown = leveler::changeRange (shown, r.start, r.end, [db] (float) { return db; });
+        }
+        select (r);
+    }
+    else if (drag == Drag::line)
+    {
+        // Sigue al mouse; con Mayus va 10 veces mas fino
+        dragDb += (lastY - e.position.y) / gainScale() * (e.mods.isShiftDown() ? 0.1f : 1.0f);
+        lastY = e.position.y;
+        const float d = std::round (dragDb * 10.0f) / 10.0f;
+        shown = leveler::changeRange (beforeDrag, target.start, target.end, [d] (float db) { return db + d; });
+        repaint();
+        if (onChange) onChange();
+    }
+}
+
+void WaveView::mouseUp (const juce::MouseEvent& e)
+{
+    const auto was = drag;
+    drag = Drag::none;
+    if (was == Drag::none) return;
+
+    if (! moved)
+    {
+        if (was == Drag::pending) // un clic: saltar ahi y quitar la marca
+        {
+            proc.seek (juce::jmin (timeAt (e.position.x), duration() * 0.9999));
+            select ({});
+            refreshPlayhead();
+        }
+        return;
+    }
+    if (was == Drag::line || was == Drag::edge)
+    {
+        proc.setEdits (shown); // todo el arrastre es un solo paso de deshacer
+        editsChanged();
+    }
+}
+
+void WaveView::mouseDoubleClick (const juce::MouseEvent& e)
+{
+    if (! hasAudio() || ! nearLine (e.position)) return;
+    const double t = timeAt (e.position.x);
+    for (const auto& x : proc.getEdits())
+        if (t >= x.start && t <= x.end)
+        {
+            proc.setEdits (leveler::changeRange (proc.getEdits(), x.start, x.end, [] (float) { return 0.0f; }));
+            editsChanged();
+            return;
+        }
+}
+
+//==============================================================================
+void WaveView::paintLane (juce::Graphics& g, int index, const juce::AudioBuffer<float>& audio, const std::vector<float>& wave,
                           juce::Colour col, const juce::String& name, bool active)
 {
+    const auto r = lane (index);
     const float mid = static_cast<float> (r.getCentreY());
     const float half = static_cast<float> (r.getHeight()) * 0.48f;
     const auto clip = g.getClipBounds();
-    const auto bins = static_cast<int> (wave.size());
+    const int samples = audio.getNumSamples();
+    const double perPixel = viewLength * view.source->sampleRate / r.getWidth();
+    const double first = viewStart * view.source->sampleRate;
+    const double perBin = static_cast<double> (samples) / static_cast<double> (wave.size());
 
     g.setColour (col.withAlpha (active ? 0.95f : 0.45f));
     for (int x = juce::jmax (0, clip.getX() - r.getX()); x < juce::jmin (r.getWidth(), clip.getRight() - r.getX()); ++x)
     {
-        const int a = x * bins / r.getWidth(), b = juce::jmax (a + 1, (x + 1) * bins / r.getWidth());
+        const double a = first + x * perPixel, b = a + perPixel;
         float p = 0.0f;
-        for (int k = a; k < juce::jmin (b, bins); ++k) p = juce::jmax (p, wave[static_cast<size_t> (k)]);
+        if (perPixel > perBin * 1.5) // de lejos bastan los picos ya calculados
+        {
+            const int last = juce::jmin (static_cast<int> (wave.size()), static_cast<int> (b / perBin) + 1);
+            for (int k = static_cast<int> (a / perBin); k < last; ++k) p = juce::jmax (p, wave[static_cast<size_t> (k)]);
+        }
+        else
+        {
+            const int from = juce::jlimit (0, samples - 1, static_cast<int> (a));
+            p = audio.getMagnitude (from, juce::jlimit (1, samples - from, static_cast<int> (b) - from + 1));
+        }
         const float h = juce::jmax (0.5f, juce::jmin (1.0f, p) * half);
         g.fillRect (static_cast<float> (r.getX() + x), mid - h, 1.0f, h * 2.0f);
     }
@@ -165,11 +498,92 @@ void WaveView::paintLane (juce::Graphics& g, juce::Rectangle<int> r, const std::
     g.drawText (name, r.getX(), r.getY(), w, 17, juce::Justification::centred);
 }
 
+void WaveView::paintGain (juce::Graphics& g)
+{
+    const auto r = lane (1);
+    const auto& res = view.leveled->result;
+    if (res.autoDb.empty()) return;
+
+    for (const auto& e : shown)
+    {
+        const float a = juce::jmax (xOf (e.start), static_cast<float> (r.getX())), b = juce::jmin (xOf (e.end), static_cast<float> (r.getRight()));
+        if (b <= a) continue;
+        g.setColour (Palette::edit.withAlpha (0.16f));
+        g.fillRect (a, static_cast<float> (r.getY()), b - a, static_cast<float> (r.getHeight()));
+    }
+
+    // Linea: naranja lo automatico, rosa lo corregido. En rojo, lo que el techo de -1 dBFS no deja subir
+    juce::Path autoPath, editPath, ceilPath;
+    bool wasEdit = false, inCeil = false;
+    const bool fresh = shown == res.settings.edits;
+    for (int x = 0; x <= r.getWidth(); ++x)
+    {
+        const float px = static_cast<float> (r.getX() + x);
+        const double t = timeAt (px);
+        const float y = lineYAt (t);
+        const bool isEdit = std::abs (leveler::editAt (shown, t)) > 0.02f;
+        auto& path = isEdit ? editPath : autoPath;
+        if (x == 0 || isEdit != wasEdit)
+        {
+            if (x > 0) (wasEdit ? editPath : autoPath).lineTo (px, y);
+            path.startNewSubPath (px, y);
+        }
+        else path.lineTo (px, y);
+        wasEdit = isEdit;
+
+        const float real = res.gainDb[static_cast<size_t> (juce::jlimit (0.0, static_cast<double> (res.gainDb.size() - 1), t / res.hopSeconds))];
+        const bool cut = fresh && requestedDb (t) - real > 0.5f;
+        if (cut)
+        {
+            const float ry = juce::jlimit (static_cast<float> (r.getY() + 2), static_cast<float> (r.getBottom() - 2),
+                                           static_cast<float> (r.getCentreY()) - real * gainScale());
+            if (inCeil) ceilPath.lineTo (px, ry);
+            else        ceilPath.startNewSubPath (px, ry);
+        }
+        inCeil = cut;
+    }
+    g.setColour (Palette::red);
+    g.strokePath (ceilPath, juce::PathStrokeType (1.4f));
+    for (auto* p : { &autoPath, &editPath })
+    {
+        g.setColour (Palette::bgOuter.withAlpha (0.8f));
+        g.strokePath (*p, juce::PathStrokeType (3.8f));
+        g.setColour (p == &autoPath ? Palette::amber : Palette::edit);
+        g.strokePath (*p, juce::PathStrokeType (p == &autoPath ? 1.7f : 2.2f));
+    }
+
+    // Marca de seleccion, en las dos ondas
+    if (selection.valid())
+    {
+        const float a = xOf (selection.start), b = xOf (selection.end);
+        const float top = static_cast<float> (lane (0).getY()), h = static_cast<float> (r.getBottom()) - top;
+        g.setColour (juce::Colours::white.withAlpha (0.10f));
+        g.fillRect (a, top, b - a, h);
+        g.setColour (juce::Colours::white.withAlpha (0.75f));
+        g.fillRect (a - 0.5f, top, 1.0f, h);
+        g.fillRect (b - 0.5f, top, 1.0f, h);
+    }
+
+    // Valor exacto mientras se arrastra
+    if (drag == Drag::line && selection.valid())
+    {
+        const double t = juce::jlimit (viewStart, viewStart + viewLength, 0.5 * (selection.start + selection.end));
+        float db = 0.0f;
+        const auto text = selectionDb (db) ? dbText (db) + " dB" : utf ("varios");
+        auto box = juce::Rectangle<float> (92.0f, 22.0f).withCentre ({ xOf (t), lineYAt (t) - 20.0f }).constrainedWithin (r.toFloat());
+        g.setColour (Palette::edit);
+        g.fillRoundedRectangle (box, 5.0f);
+        g.setColour (juce::Colours::white);
+        g.setFont (font (13.0f, true));
+        g.drawText (text, box, juce::Justification::centred);
+    }
+}
+
 void WaveView::paint (juce::Graphics& g)
 {
     panel (g, getLocalBounds(), Palette::bgWell);
 
-    if (view.source == nullptr || view.leveled == nullptr)
+    if (! hasAudio())
     {
         auto r = getLocalBounds().reduced (16);
         g.setColour (hover ? Palette::cyanLight : Palette::border.brighter (0.3f));
@@ -191,33 +605,15 @@ void WaveView::paint (juce::Graphics& g)
     }
 
     const bool original = proc.isListeningOriginal();
-    paintLane (g, lane (0), view.source->wave, Palette::waveGrey, "ORIGINAL", original);
-    const auto low = lane (1);
-    paintLane (g, low, view.leveled->wave, Palette::cyanLight, "NIVELADO", ! original);
-
-    // Curva de ganancia: 0 dB en el centro
-    const auto& gain = view.leveled->result.gainDb;
-    if (gain.size() > 1)
     {
-        juce::Path path;
-        const float scale = static_cast<float> (low.getHeight()) * 0.42f / 24.0f;
-        for (int x = 0; x < low.getWidth(); ++x)
-        {
-            const auto i = static_cast<size_t> (static_cast<double> (x) / low.getWidth() * static_cast<double> (gain.size() - 1));
-            const float y = static_cast<float> (low.getCentreY()) - juce::jlimit (-24.0f, 24.0f, gain[i]) * scale;
-            if (x == 0) path.startNewSubPath (static_cast<float> (low.getX()), y);
-            else        path.lineTo (static_cast<float> (low.getX() + x), y);
-        }
-        g.setColour (Palette::bgOuter.withAlpha (0.8f));
-        g.strokePath (path, juce::PathStrokeType (3.5f));
-        g.setColour (Palette::amber);
-        g.strokePath (path, juce::PathStrokeType (1.6f));
-        g.setFont (font (10.5f));
-        g.drawText ("Ganancia", low.getRight() - 66, low.getY(), 62, 15, juce::Justification::right);
+        juce::Graphics::ScopedSaveState state (g);
+        g.reduceClipRegion (lane (0).getUnion (lane (1)));
+        paintLane (g, 0, view.source->audio, view.source->wave, Palette::waveGrey, "ORIGINAL", original);
+        paintLane (g, 1, view.leveled->result.audio, view.leveled->wave, Palette::cyanLight, "NIVELADO", ! original);
+        paintGain (g);
+        g.setColour (Palette::textMain);
+        g.fillRect (juce::roundToInt (xOf (proc.getPosition())), 6, 1, getHeight() - 12);
     }
-
-    g.setColour (Palette::textMain);
-    g.fillRect (playheadX(), 6, 1, getHeight() - 12);
 
     if (hover)
     {
@@ -317,9 +713,11 @@ StemLevelerAudioProcessorEditor::StemLevelerAudioProcessorEditor (StemLevelerAud
     addAndMakeVisible (waves);
     addAndMakeVisible (dragPad);
 
-    for (auto* b : { &autoBtn, &peakBtn, &rmsBtn, &playBtn, &originalBtn, &leveledBtn, &loadBtn, &saveBtn, &restoreBtn, &infoBtn })
+    for (auto* b : { &autoBtn, &peakBtn, &rmsBtn, &playBtn, &originalBtn, &leveledBtn, &loadBtn, &saveBtn, &restoreBtn, &infoBtn,
+                     &clearBtn, &zoomOutBtn, &zoomInBtn, &zoomAllBtn })
     {
         addAndMakeVisible (b);
+        b->setWantsKeyboardFocus (false); // la barra espaciadora es siempre para escuchar
         b->setColour (juce::TextButton::buttonColourId, Palette::bgWell);
         b->setColour (juce::TextButton::textColourOffId, Palette::textMuted);
     }
@@ -327,7 +725,46 @@ StemLevelerAudioProcessorEditor::StemLevelerAudioProcessorEditor (StemLevelerAud
     autoBtn.onClick = [this] { setMode (0); };
     peakBtn.onClick = [this] { setMode (1); };
     rmsBtn.onClick  = [this] { setMode (2); };
-    playBtn.onClick = [this] { proc.setPlaying (! proc.isPlaying()); refresh(); };
+    playBtn.onClick = [this] { togglePlay(); };
+    for (auto* b : { &undoBtn, &redoBtn })
+    {
+        addAndMakeVisible (b);
+        b->setWantsKeyboardFocus (false);
+    }
+    undoBtn.onClick = [this] { proc.undo(); waves.editsChanged(); refresh(); };
+    redoBtn.onClick = [this] { proc.redo(); waves.editsChanged(); refresh(); };
+    clearBtn.onClick = [this] { proc.setEdits ({}); waves.editsChanged(); refresh(); };
+    zoomOutBtn.onClick = [this] { waves.zoomCentre (0.5); };
+    zoomInBtn.onClick  = [this] { waves.zoomCentre (2.0); };
+    zoomAllBtn.onClick = [this] { waves.zoomAll(); };
+
+    addAndMakeVisible (rangeText);
+    rangeText.setFont (font (12.0f));
+    rangeText.setColour (juce::Label::textColourId, Palette::textMuted);
+    rangeText.setMinimumHorizontalScale (0.7f);
+    addAndMakeVisible (dbBox);
+    dbBox.setFont (font (13.0f, true));
+    dbBox.setJustificationType (juce::Justification::centred);
+    dbBox.setEditable (true, true, false);
+    dbBox.setColour (juce::Label::backgroundColourId, Palette::bgWell);
+    dbBox.setColour (juce::Label::outlineColourId, Palette::edit.withAlpha (0.6f));
+    dbBox.setColour (juce::Label::textColourId, Palette::textMain);
+    dbBox.onEditorShow = [this]
+    {
+        if (auto* ed = dbBox.getCurrentTextEditor())
+        {
+            ed->setInputRestrictions (6, "+-0123456789.,");
+            ed->selectAll();
+        }
+    };
+    dbBox.onTextChange = [this]
+    {
+        const auto t = dbBox.getText().replaceCharacter (',', '.').trim();
+        if (t.containsAnyOf ("0123456789")) waves.setSelectionDb (t.getFloatValue());
+        refreshSelection();
+        grabKeyboardFocus();
+    };
+    waves.onChange = [this] { refreshSelection(); };
     originalBtn.onClick = [this] { proc.setListenOriginal (true); refresh(); };
     leveledBtn.onClick  = [this] { proc.setListenOriginal (false); refresh(); };
     loadBtn.onClick = [this] { chooseFile(); };
@@ -338,6 +775,7 @@ StemLevelerAudioProcessorEditor::StemLevelerAudioProcessorEditor (StemLevelerAud
     for (int i = 0; i < kCards; ++i)
     {
         auto& s = sliders[i];
+        s.setWantsKeyboardFocus (false);
         s.setName (i >= 3 ? "amber" : "cyan");
         s.setSliderStyle (juce::Slider::LinearHorizontal);
         s.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
@@ -345,6 +783,7 @@ StemLevelerAudioProcessorEditor::StemLevelerAudioProcessorEditor (StemLevelerAud
         attachments[i] = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (proc.apvts, kParamIds[i], s);
     }
 
+    setWantsKeyboardFocus (true);
     addChildComponent (info);
     const bool helpOn = StemLevelerAudioProcessor::loadHelpEnabled();
     info.help.setToggleState (helpOn, juce::dontSendNotification);
@@ -356,12 +795,20 @@ StemLevelerAudioProcessorEditor::StemLevelerAudioProcessorEditor (StemLevelerAud
         helpWindow.setOn (on);
     };
 
-    waves.setTooltip (utf ("Arriba el original, abajo el nivelado. La l\xc3\xadnea naranja es la ganancia: en el centro no cambia nada, arriba sube y abajo baja. Haz clic para saltar a ese punto, o suelta aqu\xc3\xad otro audio."));
+    waves.setTooltip (utf ("Arriba el original, abajo el nivelado. Clic: saltar a ese punto. Arrastra sobre la onda para marcar una parte exacta; arrastra la l\xc3\xadnea naranja para subirla o bajarla (con May\xc3\xbas, m\xc3\xa1s fino). Los bordes se ajustan arrastr\xc3\xa1ndolos. Rueda: zoom. May\xc3\xbas + rueda: desplazar."));
+    undoBtn.setTooltip (utf ("Deshacer la \xc3\xbaltima correcci\xc3\xb3n (Ctrl+Z)."));
+    redoBtn.setTooltip (utf ("Rehacer la correcci\xc3\xb3n deshecha (Ctrl+Y)."));
+    clearBtn.setTooltip (utf ("Quita todas las correcciones hechas a mano y deja solo lo autom\xc3\xa1tico. Se puede deshacer."));
+    zoomOutBtn.setTooltip (utf ("Alejar."));
+    zoomInBtn.setTooltip (utf ("Acercar, para marcar con m\xc3\xa1s precisi\xc3\xb3n."));
+    zoomAllBtn.setTooltip (utf ("Ver el audio completo."));
+    dbBox.setTooltip (utf ("Correcci\xc3\xb3n de la parte marcada, sumada a lo autom\xc3\xa1tico. Haz clic y escribe el valor exacto en dB; 0 la quita."));
+    rangeText.setTooltip (utf ("Inicio y final exactos de la parte marcada (minutos:segundos.mil\xc3\xa9simas)."));
     dragPad.setTooltip (utf ("Arrastra este recuadro a la playlist para poner el WAV nivelado. Tu archivo original no se toca."));
     loadBtn.setTooltip (utf ("Busca un audio en tu computadora. Tambi\xc3\xa9n puedes soltarlo directamente en la ventana."));
     restoreBtn.setTooltip (utf ("Vuelve a poner todos los ajustes de f\xc3\xa1""brica. No quita el audio cargado."));
     infoBtn.setTooltip (utf ("Cr\xc3\xa9""ditos, y activar o desactivar estas ayudas."));
-    playBtn.setTooltip (utf ("Escucha el audio aqu\xc3\xad, antes de llevarlo a la playlist. No suena al exportar la canci\xc3\xb3n."));
+    playBtn.setTooltip (utf ("Escucha el audio aqu\xc3\xad, antes de llevarlo a la playlist. Tambi\xc3\xa9n con la barra espaciadora. No suena al exportar la canci\xc3\xb3n."));
     originalBtn.setTooltip (utf ("Escucha el audio como lo cargaste. Puedes cambiar mientras suena."));
     leveledBtn.setTooltip (utf ("Escucha el resultado nivelado. Puedes cambiar mientras suena."));
     saveBtn.setTooltip (utf ("Guarda el WAV nivelado en Documentos, carpeta LOBO STEM LEVELER, y la abre."));
@@ -371,8 +818,9 @@ StemLevelerAudioProcessorEditor::StemLevelerAudioProcessorEditor (StemLevelerAud
     for (int i = 0; i < kCards; ++i)
         sliders[i].setTooltip (utf (kCardHelp[i]) + utf (" Doble clic: valor de f\xc3\xa1""brica."));
     setResizable (true, true);
-    setResizeLimits (820, 600, 1500, 1050);
-    setSize (960, 680);
+    setResizeLimits (820, 640, 1500, 1050);
+    setSize (960, 720);
+    refreshSelection();
     refresh();
     startTimerHz (30);
 }
@@ -411,6 +859,48 @@ void StemLevelerAudioProcessorEditor::filesDropped (const juce::StringArray& fil
 {
     waves.setDropHover (false);
     if (files.size() > 0) proc.loadFile (juce::File (files[0]));
+}
+
+void StemLevelerAudioProcessorEditor::togglePlay()
+{
+    if (view.leveled == nullptr) return;
+    proc.setPlaying (! proc.isPlaying());
+    refresh();
+}
+
+bool StemLevelerAudioProcessorEditor::keyPressed (const juce::KeyPress& k)
+{
+    const auto ctrl = juce::ModifierKeys::commandModifier;
+    if (k.getKeyCode() == juce::KeyPress::spaceKey && ! k.getModifiers().isAnyModifierKeyDown())
+    {
+        togglePlay();
+        return true; // tambien sin audio: que no arranque el play del DAW por sorpresa
+    }
+    if (k == juce::KeyPress ('z', ctrl, 0)) { undoBtn.triggerClick(); return true; }
+    if (k == juce::KeyPress ('y', ctrl, 0) || k == juce::KeyPress ('z', ctrl | juce::ModifierKeys::shiftModifier, 0))
+    {
+        redoBtn.triggerClick();
+        return true;
+    }
+    if (k.getKeyCode() == juce::KeyPress::deleteKey && waves.getSelection().valid())
+    {
+        waves.setSelectionDb (0.0f);
+        return true;
+    }
+    return false;
+}
+
+void StemLevelerAudioProcessorEditor::refreshSelection()
+{
+    const auto r = waves.getSelection();
+    const bool on = r.valid();
+    float db = 0.0f;
+    const bool same = on && waves.selectionDb (db);
+    if (! dbBox.isBeingEdited())
+        dbBox.setText (! on ? juce::String ("--") : (same ? dbText (db) : juce::String ("varios")), juce::dontSendNotification);
+    dbBox.setEnabled (on);
+    rangeText.setText (on ? "dB   " + exactTime (r.start) + " a " + exactTime (r.end)
+                          : utf ("Arrastra sobre la onda para marcar una parte"), juce::dontSendNotification);
 }
 
 juce::String StemLevelerAudioProcessorEditor::getTooltip()
@@ -467,6 +957,7 @@ void StemLevelerAudioProcessorEditor::refresh()
     // Se repinta solo cuando cambia algo visible
     juce::String now;
     now << rev << '|' << s.mode << '|' << s.target << '|' << s.smoothMs << '|' << s.floorDb << '|' << s.range << '|' << s.trim
+        << '|' << static_cast<int> (s.edits.size()) << (proc.canUndo() ? 1 : 0) << (proc.canRedo() ? 1 : 0)
         << '|' << (ready ? 1 : 0) << (busy ? 1 : 0) << (playing ? 1 : 0) << (orig ? 1 : 0) << '|' << time;
     if (now == signature) return;
     signature = now;
@@ -486,6 +977,10 @@ void StemLevelerAudioProcessorEditor::refresh()
     playBtn.setButtonText (playing ? "Pausa" : "Escuchar");
     playBtn.setEnabled (view.leveled != nullptr);
     saveBtn.setEnabled (ready);
+    undoBtn.setEnabled (proc.canUndo());
+    redoBtn.setEnabled (proc.canRedo());
+    clearBtn.setEnabled (! s.edits.empty());
+    for (auto* b : { &zoomOutBtn, &zoomInBtn, &zoomAllBtn }) b->setEnabled (view.leveled != nullptr);
     dragPad.setReady (ready);
     dragPad.repaint();
     sliders[0].setEnabled (s.mode != 0); // en Auto el objetivo lo pone el tipo de stem
@@ -511,8 +1006,25 @@ void StemLevelerAudioProcessorEditor::resized()
     auto statRow = area.removeFromBottom (66);
     area.removeFromBottom (10);
     auto transport = area.removeFromBottom (52);
-    area.removeFromBottom (10);
+    area.removeFromBottom (8);
+    auto tools = area.removeFromBottom (26);
+    area.removeFromBottom (6);
     waves.setBounds (area);
+
+    undoBtn.setBounds (tools.removeFromLeft (34));
+    tools.removeFromLeft (4);
+    redoBtn.setBounds (tools.removeFromLeft (34));
+    tools.removeFromLeft (8);
+    clearBtn.setBounds (tools.removeFromLeft (140));
+    zoomAllBtn.setBounds (tools.removeFromRight (76));
+    tools.removeFromRight (4);
+    zoomInBtn.setBounds (tools.removeFromRight (30));
+    tools.removeFromRight (4);
+    zoomOutBtn.setBounds (tools.removeFromRight (30));
+    tools.removeFromLeft (14);
+    dbBox.setBounds (tools.removeFromLeft (64));
+    tools.removeFromLeft (4);
+    rangeText.setBounds (tools);
 
     dragPad.setBounds (transport.removeFromRight (250));
     transport.removeFromRight (10);

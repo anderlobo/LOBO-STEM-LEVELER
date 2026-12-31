@@ -174,6 +174,56 @@ namespace
     }
 }
 
+Edits changeRange (const Edits& in, double start, double end, const std::function<float (float)>& newDb)
+{
+    Edits out;
+    const auto add = [&out] (double a, double b, float db)
+    {
+        if (b - a < 1.0e-6 || std::abs (db) < 0.05f) return;
+        if (! out.empty() && std::abs (out.back().end - a) < 1.0e-6 && std::abs (out.back().db - db) < 0.001f)
+            out.back().end = b;
+        else
+            out.push_back ({ a, b, db });
+    };
+    const auto changed = [&] (float db)
+    {
+        // Pasos exactos de 0.1 dB
+        return std::round (juce::jlimit (-kMaxEditDb, kMaxEditDb, newDb (db)) * 10.0f) / 10.0f;
+    };
+
+    for (const auto& e : in) // lo que queda antes
+        if (e.start < start) add (e.start, juce::jmin (e.end, start), e.db);
+
+    double at = start;
+    for (const auto& e : in)
+    {
+        const double a = juce::jmax (e.start, start), b = juce::jmin (e.end, end);
+        if (b <= a) continue;
+        add (at, a, changed (0.0f));
+        add (a, b, changed (e.db));
+        at = b;
+    }
+    add (at, end, changed (0.0f));
+
+    for (const auto& e : in) // lo que queda despues
+        if (e.end > end) add (juce::jmax (e.start, end), e.end, e.db);
+    return out;
+}
+
+float editAt (const Edits& edits, double t)
+{
+    const auto step = [] (double x) // 0 -> 1 alrededor del borde
+    {
+        const double u = juce::jlimit (0.0, 1.0, x / kEditRamp + 0.5);
+        return u * u * (3.0 - 2.0 * u);
+    };
+    double sum = 0.0;
+    for (const auto& e : edits)
+        if (t > e.start - kEditRamp && t < e.end + kEditRamp)
+            sum += e.db * (step (t - e.start) - step (t - e.end));
+    return static_cast<float> (sum);
+}
+
 bool usesPeak (int mode, int category)
 {
     return mode == 1 || (mode == 0 && category <= voice);
@@ -376,6 +426,16 @@ bool process (const juce::AudioBuffer<float>& in, double sampleRate, const Setti
         }
     }
     if (stop()) return false;
+
+    // Correcciones a mano, sobre lo automatico
+    out.hopSeconds = hop / sampleRate;
+    out.autoDb = ride;
+    out.spans.clear();
+    for (const auto& p : phrases)
+        out.spans.push_back ({ p.start * out.hopSeconds, juce::jmin (p.end * out.hopSeconds, samples / sampleRate) });
+    if (! s.edits.empty())
+        for (int i = 0; i < n; ++i)
+            ride[at (i)] += editAt (s.edits, (i + 0.5) * out.hopSeconds);
 
     // 5) Techo: la ganancia baja suavemente alrededor de un pico que lo pasaria. No recorta la onda
     constexpr int r = 16;

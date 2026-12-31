@@ -99,7 +99,68 @@ juce::AudioProcessorValueTreeState::ParameterLayout StemLevelerAudioProcessor::c
 leveler::Settings StemLevelerAudioProcessor::getSettings() const
 {
     return { static_cast<int> (std::lround (pMode->load())), pTarget->load(), pSmooth->load(),
-             pFloor->load(), pRange->load(), pTrim->load() };
+             pFloor->load(), pRange->load(), pTrim->load(), getEdits() };
+}
+
+//==============================================================================
+leveler::Edits StemLevelerAudioProcessor::getEdits() const
+{
+    const juce::ScopedLock sl (dataLock);
+    return edits;
+}
+
+void StemLevelerAudioProcessor::setEdits (const leveler::Edits& e)
+{
+    const juce::ScopedLock sl (dataLock);
+    if (source == nullptr || e == edits) return;
+    undoStack.push_back (edits);
+    if (undoStack.size() > 200) undoStack.erase (undoStack.begin());
+    redoStack.clear();
+    edits = e;
+}
+
+void StemLevelerAudioProcessor::undo()
+{
+    const juce::ScopedLock sl (dataLock);
+    if (undoStack.empty()) return;
+    redoStack.push_back (edits);
+    edits = undoStack.back();
+    undoStack.pop_back();
+}
+
+void StemLevelerAudioProcessor::redo()
+{
+    const juce::ScopedLock sl (dataLock);
+    if (redoStack.empty()) return;
+    undoStack.push_back (edits);
+    edits = redoStack.back();
+    redoStack.pop_back();
+}
+
+bool StemLevelerAudioProcessor::canUndo() const { const juce::ScopedLock sl (dataLock); return ! undoStack.empty(); }
+bool StemLevelerAudioProcessor::canRedo() const { const juce::ScopedLock sl (dataLock); return ! redoStack.empty(); }
+
+juce::String StemLevelerAudioProcessor::editsToText (const leveler::Edits& list)
+{
+    juce::String s;
+    for (const auto& e : list)
+        s << juce::String (e.start, 6) << ' ' << juce::String (e.end, 6) << ' ' << juce::String (e.db, 1) << ';';
+    return s;
+}
+
+leveler::Edits StemLevelerAudioProcessor::editsFromText (const juce::String& text)
+{
+    leveler::Edits list;
+    for (const auto& item : juce::StringArray::fromTokens (text, ";", ""))
+    {
+        const auto v = juce::StringArray::fromTokens (item, " ", "");
+        if (v.size() != 3) continue;
+        const double a = v[0].getDoubleValue(), b = v[1].getDoubleValue();
+        const float db = v[2].getFloatValue();
+        if (std::isfinite (a) && std::isfinite (b) && std::isfinite (db) && a >= 0.0 && b > a)
+            list = leveler::changeRange (list, a, b, [db] (float) { return db; });
+    }
+    return list;
 }
 
 void StemLevelerAudioProcessor::restoreDefaults()
@@ -134,7 +195,9 @@ bool StemLevelerAudioProcessor::isReady() const
 
 //==============================================================================
 // Hilo de trabajo
-void StemLevelerAudioProcessor::loadFile (const juce::File& f)
+void StemLevelerAudioProcessor::loadFile (const juce::File& f) { loadFile (f, {}); }
+
+void StemLevelerAudioProcessor::loadFile (const juce::File& f, const leveler::Edits& withEdits)
 {
     {
         const juce::ScopedLock sl (dataLock);
@@ -144,6 +207,7 @@ void StemLevelerAudioProcessor::loadFile (const juce::File& f)
     {
         const juce::ScopedLock sl (requestLock);
         requestedFile = f;
+        requestedEdits = withEdits;
         loadRequested.store (true);
     }
     ++revision;
@@ -165,6 +229,7 @@ void StemLevelerAudioProcessor::timerCallback()
 
     // Un ajuste cambio y ya se quedo quieto: se vuelve a nivelar solo, sin recargar el archivo
     const auto now = getSettings();
+    // (las correcciones a mano ya llegan completas al soltar el mouse: solo se esperan los sliders)
     const bool still = now == lastSeen;
     lastSeen = now;
     if (! still || busy.load() || loadRequested.load() || levelRequested.load())
@@ -220,6 +285,12 @@ void StemLevelerAudioProcessor::publish (SourcePtr s, LeveledPtr l)
 {
     {
         const juce::ScopedLock sl (dataLock);
+        if (source != s) // stem nuevo: sus correcciones, y nada que deshacer
+        {
+            edits = l->result.settings.edits;
+            undoStack.clear();
+            redoStack.clear();
+        }
         source = s;
         leveled = l;
         error.clear();
@@ -288,8 +359,13 @@ void StemLevelerAudioProcessor::doLoad (const juce::File& f)
     s->category = leveler::detectCategory (s->audio, s->sampleRate, stop);
     s->wave = makeWave (s->audio);
 
+    auto settings = getSettings();
+    {
+        const juce::ScopedLock sl (requestLock);
+        settings.edits = requestedEdits;
+    }
     auto l = std::make_shared<Leveled>();
-    if (stop() || ! leveler::process (s->audio, s->sampleRate, getSettings(), s->category, l->result, stop))
+    if (stop() || ! leveler::process (s->audio, s->sampleRate, settings, s->category, l->result, stop))
         return;
     l->wave = makeWave (l->result.audio);
     publish (s, l);
@@ -461,7 +537,10 @@ void StemLevelerAudioProcessor::getStateInformation (juce::MemoryBlock& destData
     auto state = apvts.copyState();
     {
         const juce::ScopedLock sl (dataLock);
+        const juce::ScopedLock rl (requestLock);
+        const bool pending = source == nullptr || source->file != wantedFile; // aun cargando, o no se encontro
         state.setProperty ("audioFile", wantedFile.getFullPathName(), nullptr);
+        state.setProperty ("edits", editsToText (pending ? requestedEdits : edits), nullptr);
     }
     if (auto xml = state.createXml())
         copyXmlToBinary (*xml, destData);
@@ -486,7 +565,9 @@ void StemLevelerAudioProcessor::setStateInformation (const void* data, int sizeI
         const juce::ScopedLock sl (dataLock);
         same = wantedFile == f;
     }
-    if (! same) loadFile (f);
+    const auto saved = editsFromText (state.getProperty ("edits").toString());
+    if (same && getView().source != nullptr) setEdits (saved);
+    else                                     loadFile (f, saved);
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()

@@ -4,8 +4,9 @@ Nivela stems completos frase por frase. Se suelta el audio en el plugin, se nive
 
 1. Arrastra un WAV, AIFF, FLAC, OGG o MP3 a la ventana.
 2. Mueve los ajustes: se vuelve a nivelar solo, sin cargar el archivo otra vez.
-3. Compara **Original** y **Nivelado** con el botón **Escuchar**.
-4. Arrastra el recuadro **ARRASTRA A LA PLAYLIST** a tu DAW.
+3. Si quieres corregir algo a mano: arrastra sobre la onda para marcar la parte exacta y sube o baja la línea de ganancia, o escribe los dB. Rueda del mouse = zoom. Hay deshacer, rehacer y **Quitar correcciones**.
+4. Compara **Original** y **Nivelado** con el botón **Escuchar** o la barra espaciadora.
+5. Arrastra el recuadro **ARRASTRA A LA PLAYLIST** a tu DAW.
 
 El original nunca se modifica. Los WAV nivelados se guardan en `Documentos\LOBO STEM LEVELER`; no borres esa carpeta si los usas en un proyecto. El pico de salida nunca pasa de -1 dBFS (pico de muestra).
 

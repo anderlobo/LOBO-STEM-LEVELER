@@ -13,26 +13,86 @@ public:
     void drawTooltip (juce::Graphics&, const juce::String&, int width, int height) override;
 };
 
-// Las dos ondas, una encima de otra, con la misma escala. Clic para saltar a ese punto
-class WaveView : public juce::Component, public juce::SettableTooltipClient
+// Flechas de deshacer y rehacer, dibujadas (no dependen de ninguna fuente)
+class HistoryButton : public juce::Button
 {
 public:
-    explicit WaveView (StemLevelerAudioProcessor& p) : proc (p) {}
-    void setView (const StemLevelerAudioProcessor::View& v) { view = v; repaint(); }
-    void setDropHover (bool b) { if (hover != b) { hover = b; repaint(); } }
-    void refreshPlayhead();
-    void paint (juce::Graphics&) override;
-    void mouseDown (const juce::MouseEvent& e) override { jumpTo (e); }
-    void mouseDrag (const juce::MouseEvent& e) override { jumpTo (e); }
+    explicit HistoryButton (bool pointsRight) : juce::Button ({}), right (pointsRight) {}
+    void paintButton (juce::Graphics&, bool over, bool down) override;
 
 private:
-    void jumpTo (const juce::MouseEvent&);
-    void paintLane (juce::Graphics&, juce::Rectangle<int>, const std::vector<float>&, juce::Colour, const juce::String&, bool active);
+    bool right;
+};
+
+// Las dos ondas con la misma escala, zoom, y la linea de ganancia que se puede corregir a mano:
+//   clic = saltar ahi  |  arrastrar en la onda = marcar una parte exacta
+//   arrastrar la linea = subir o bajar lo marcado (o la frase entera)  |  arrastrar un borde = ajustarlo
+class WaveView : public juce::Component, public juce::SettableTooltipClient, private juce::ScrollBar::Listener
+{
+public:
+    struct Range { double start = 0.0, end = 0.0; bool valid() const { return end > start; } };
+
+    explicit WaveView (StemLevelerAudioProcessor&);
+    void setView (const StemLevelerAudioProcessor::View&);
+    void setDropHover (bool b) { if (hover != b) { hover = b; repaint(); } }
+    void refreshPlayhead();
+    void editsChanged();
+
+    Range getSelection() const { return selection; }
+    void clearSelection() { select ({}); }
+    bool selectionDb (float& db) const;   // false si la parte marcada mezcla varias correcciones
+    void setSelectionDb (float db);       // valor exacto para lo marcado
+    void zoom (double factor, double aroundSeconds);
+    void zoomCentre (double factor) { zoom (factor, viewStart + viewLength * 0.5); }
+    void zoomAll();
+    std::function<void()> onChange;
+
+    void paint (juce::Graphics&) override;
+    void resized() override;
+    void mouseMove (const juce::MouseEvent&) override;
+    void mouseDown (const juce::MouseEvent&) override;
+    void mouseDrag (const juce::MouseEvent&) override;
+    void mouseUp (const juce::MouseEvent&) override;
+    void mouseDoubleClick (const juce::MouseEvent&) override;
+    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+
     juce::Rectangle<int> lane (int index) const;
-    int playheadX() const;
+    float xOf (double seconds) const;
+    double timeAt (float x) const;
+    float lineYAt (double seconds) const; // altura de la linea de ganancia
+
+private:
+    enum class Drag { none, pending, select, line, edge };
+    struct Edge { bool found = false, isStart = false, ofSelection = false; Range range; double other = 0.0; };
+
+    void scrollBarMoved (juce::ScrollBar*, double) override;
+    void showRange (double start, double length);
+    void select (Range);
+    bool hasAudio() const { return view.source != nullptr && view.leveled != nullptr; }
+    double duration() const { return view.source != nullptr ? view.source->seconds() : 1.0; }
+    float requestedDb (double seconds) const;
+    bool nearLine (juce::Point<float>) const;
+    Edge edgeNear (juce::Point<float>) const;
+    Range rangeForLine (double seconds) const;
+    float gainScale() const { return static_cast<float> (lane (1).getHeight()) * 0.47f / 34.0f; }
+    void paintLane (juce::Graphics&, int index, const juce::AudioBuffer<float>&, const std::vector<float>&,
+                    juce::Colour, const juce::String&, bool active);
+    void paintGain (juce::Graphics&);
 
     StemLevelerAudioProcessor& proc;
     StemLevelerAudioProcessor::View view;
+    juce::ScrollBar scroll { false };
+    double viewStart = 0.0, viewLength = 1.0;
+
+    leveler::Edits shown;       // lo que se dibuja: lo guardado, o el borrador mientras se arrastra
+    leveler::Edits beforeDrag;
+    Range selection, target;
+    Edge edge;
+    Drag drag = Drag::none;
+    double anchor = 0.0;
+    float dragDb = 0.0f, lastY = 0.0f;
+    bool moved = false;
+
     bool hover = false, lastOriginal = false;
     int lastX = -1;
 };
@@ -98,6 +158,7 @@ public:
 
     void paint (juce::Graphics&) override;
     void resized() override;
+    bool keyPressed (const juce::KeyPress&) override;
 
     bool isInterestedInFileDrag (const juce::StringArray&) override;
     void fileDragEnter (const juce::StringArray&, int, int) override { waves.setDropHover (true); }
@@ -109,6 +170,8 @@ private:
     void timerCallback() override;
     void refresh();
     void setMode (int);
+    void togglePlay();
+    void refreshSelection();
     void chooseFile();
     void saveToFolder();
 
@@ -125,6 +188,11 @@ private:
     juce::TextButton autoBtn { "Auto" }, peakBtn { "Peak" }, rmsBtn { "RMS" };
     juce::TextButton playBtn, originalBtn { "Original" }, leveledBtn { "Nivelado" };
     juce::TextButton loadBtn { "Cargar audio" }, saveBtn { "Guardar WAV" }, restoreBtn { "Restaurar" }, infoBtn { "!" };
+
+    // Barra de correccion
+    HistoryButton undoBtn { false }, redoBtn { true };
+    juce::TextButton clearBtn { "Quitar correcciones" }, zoomOutBtn { "-" }, zoomInBtn { "+" }, zoomAllBtn { "Ver todo" };
+    juce::Label dbBox, rangeText;
 
     static constexpr int kCards = 5;
     juce::Slider sliders[kCards];
