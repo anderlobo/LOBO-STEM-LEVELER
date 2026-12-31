@@ -96,15 +96,22 @@ void StemLevelerAudioProcessor::prepareToPlay (double sampleRate, int samplesPer
     hopSq = 0.0;
     ringPeak.fill (0.0f);
     ringSq.fill (0.0);
-    ringGain.fill (0.0f);
+    ringLocalPeak.fill (0.0f);
+    ringLocalSq.fill (0.0f);
+    ringWanted.fill (0.0f);
+    ringWeight.fill (0.0f);
+    ringRide.fill (0.0f);
+    ringCeil.fill (0.0f);
 
-    rideDb = 0.0f;
-    phraseGainDb = 0.0f;
-    resting = false;
-    silentHops = 0;
-    acquireHops = kAcquireHops;
-    wasPlaying = false;
+    for (int k = -kGlideRadius; k <= kGlideRadius; ++k)
+        glideWindow[static_cast<size_t> (k + kGlideRadius)]
+            = 0.5f + 0.5f * std::cos (juce::MathConstants<float>::pi * static_cast<float> (k) / static_cast<float> (kGlideRadius + 1));
+    pastHops = 0;
+    updateLevelWindow (pSmooth->load());
+
+    wantedDb = 0.0f;
     refLevelDb = -120.0f;
+    wasPlaying = false;
     smoothedGainDb = 0.0f;
     gainNow = 1.0f;
     gainStep = 0.0f;
@@ -123,11 +130,6 @@ void StemLevelerAudioProcessor::prepareToPlay (double sampleRate, int samplesPer
     clearDetector();
     clearMeterState();
     clearMeterDisplay();
-}
-
-void StemLevelerAudioProcessor::reset()
-{
-    acquireHops = kAcquireHops;
 }
 
 void StemLevelerAudioProcessor::releaseResources()
@@ -343,13 +345,21 @@ int StemLevelerAudioProcessor::classifyStem() const
 }
 
 //==============================================================================
-// Calculo de ganancia, una vez por tramo de 2.5 ms
-float StemLevelerAudioProcessor::ringRmsDb (int hopsAgo, int count) const
+// Calculo de ganancia, una vez por tramo de 2.5 ms.
+// Funciona como una mano en el fader: mide el nivel de la frase entera (pasado y futuro), y mueve la
+// ganancia despacio y sobre todo en los huecos. Las silabas conservan su relacion entre ellas.
+void StemLevelerAudioProcessor::updateLevelWindow (float smoothMs)
 {
-    double sum = 0.0;
-    for (int k = 0; k < count; ++k)
-        sum += ringSq[static_cast<size_t> ((hopIdx - 1 - hopsAgo - k) & (kRing - 1))];
-    return ampToDb (static_cast<float> (std::sqrt (sum / count)));
+    // Suavizado: 60 -> 0.5 s de memoria, 220 -> 1.1 s, 800 -> 2.5 s
+    const int hops = juce::jlimit (200, kMaxPastHops, juce::roundToInt (110.0f + smoothMs * 1.5f));
+    if (hops == pastHops)
+        return;
+
+    pastHops = hops;
+    for (int k = -pastHops; k <= kFutureHops; ++k)
+        levelWindow[static_cast<size_t> (k + pastHops)]
+            = 0.5f + 0.5f * std::cos (juce::MathConstants<float>::pi * static_cast<float> (k)
+                                      / static_cast<float> ((k < 0 ? pastHops : juce::jmax (pastHops, kFutureHops)) + 1));
 }
 
 void StemLevelerAudioProcessor::finishHop (const Settings& s)
@@ -362,72 +372,93 @@ void StemLevelerAudioProcessor::finishHop (const Settings& s)
     hopIdx = (hopIdx + 1) & (kRing - 1);
     hopPeak = 0.0f;
     hopSq = 0.0;
+    updateLevelWindow (s.smoothMs);
 
-    // Pico de todo lo que esta dentro del lookahead (incluye el tramo que va a sonar ahora)
-    float peakLin = 0.0f;
-    for (int k = 0; k <= kLookHops; ++k)
-        peakLin = juce::jmax (peakLin, ringPeak[at (k)]);
-    const float peakDb = ampToDb (peakLin);
-
-    const float nowRmsDb = ringRmsDb (0, 20);                                          // ultimos 50 ms
-    const float nowPeakDb = ampToDb (juce::jmax (ringPeak[at (0)], ringPeak[at (1)],
-                                                 ringPeak[at (2)], ringPeak[at (3)])); // ultimos 10 ms
-
-    // Peak: pico del lookahead. RMS: 400 ms, mas una lectura corta centrada para no llegar tarde a los golpes
-    const float measuredDb = s.usePeak ? peakDb
-                                       : juce::jmax (ringRmsDb (0, 160), ringRmsDb (0, 2 * kLookHops) - 3.0f);
-
-    float wanted = juce::jlimit (-s.range, s.range, s.target - measuredDb);
-    wanted = juce::jmin (wanted, kCeilingDb - s.trim - peakDb); // el techo manda sobre todo lo demas
-
-    // Cuando se puede subir: hay señal, no se esta apagando, y no es un resto muy por debajo de la frase
-    const float activityDb = s.usePeak ? nowPeakDb : nowRmsDb;
-    const bool active = activityDb >= s.floorDb;
-    refLevelDb = juce::jmax (nowPeakDb, refLevelDb - 6.0f * hopSec);
-    const bool fading  = nowRmsDb < ringRmsDb (30, 20) - 1.0f; // frente a hace 75 ms
-    const bool residue = nowPeakDb < refLevelDb - 22.0f;
-
-    if (active)
+    // 1) Nivel local, centrado
+    constexpr int agoLevel = kLevelRadius;
+    float localPeak = 0.0f;
+    double localSq = 0.0;
+    for (int k = 0; k <= 2 * kLevelRadius; ++k)
     {
-        silentHops = 0;
-        if (resting)
-        {
-            rideDb = phraseGainDb; // vuelve la frase: misma ganancia que antes de la pausa
-            resting = false;
-        }
-        if (wanted > rideDb && ! fading && ! residue)
-        {
-            // Nivela palabra por palabra. Las colas y los restos no llegan aqui (fading / residue),
-            // asi que subir rapido no los levanta. Al empezar o tras una pausa, aun con Suavizado
-            // alto, la primera palabra se engancha enseguida.
-            const float slow = s.smoothMs * 0.00025f; // 220 ms -> 55 ms
-            const float tau = acquireHops > 0 ? juce::jmin (kAcquireTau, slow) : slow;
-            rideDb += (wanted - rideDb) * (1.0f - std::exp (-hopSec / tau));
-        }
-        if (acquireHops > 0) --acquireHops;
+        localSq += ringSq[at (k)];
+        if (std::abs (k - agoLevel) <= 4)
+            localPeak = juce::jmax (localPeak, ringPeak[at (k)]);
     }
-    else if (++silentHops * hopSec > 0.35f && rideDb > 0.0f)
+    // Respiraciones y ruido de una pausa larga: muy por debajo de lo ultimo que se canto, no cuentan
+    const float localDb = ampToDb (localPeak);
+    refLevelDb = juce::jmax (localDb, refLevelDb - 0.5f * hopSec);
+    const bool counts = localDb >= s.floorDb && localDb >= refLevelDb - 20.0f;
+    ringLocalPeak[at (agoLevel)] = counts ? localPeak : 0.0f;
+    ringLocalSq[at (agoLevel)] = static_cast<float> (localSq / (2 * kLevelRadius + 1));
+
+    // 2) Nivel de la frase alrededor de este punto
+    constexpr int agoPhrase = agoLevel + kFutureHops;
+    const int windowSize = pastHops + kFutureHops + 1;
+    float top = 0.0f;
+    for (int k = 0; k < windowSize; ++k)
+        top = juce::jmax (top, ringLocalPeak[at (agoLevel + k)]);
+
+    float weight = 0.0f;
+    if (top > 0.0f)
     {
-        // Pausa: se quita el realce para no levantar el ruido de fondo
-        if (! resting) phraseGainDb = rideDb;
-        resting = true;
-        acquireHops = kAcquireHops;
-        rideDb *= std::exp (-hopSec / 0.4f);
+        const float gate = top * 0.126f; // -18 dB: colas y consonantes flojas no bajan la medida
+        double sum = 0.0, sumW = 0.0;
+        for (int k = 0; k < windowSize; ++k)
+        {
+            const size_t i = at (agoLevel + k);
+            const float q = ringLocalPeak[i];
+            if (q <= gate) continue;
+            const double w = levelWindow[static_cast<size_t> (windowSize - 1 - k)];
+            const double rel = static_cast<double> (q / top);
+            const double r2 = rel * rel, r4 = r2 * r2;
+            sum += w * (s.usePeak ? r4 * r4 : static_cast<double> (ringLocalSq[i]));
+            sumW += w;
+        }
+        if (sumW > 0.0 && sum > 0.0)
+        {
+            // Peak: media que da casi todo el peso a los picos, sin saltar con cada uno
+            const float measuredDb = s.usePeak
+                ? ampToDb (top) + static_cast<float> (2.5 * std::log10 (sum / sumW)) + kPeakMarginDb
+                : static_cast<float> (10.0 * std::log10 (sum / sumW));
+            wantedDb = juce::jlimit (-s.range, s.range, s.target - measuredDb);
+        }
+        weight = juce::jmin (1.0f, juce::square (ringLocalPeak[at (agoPhrase)] / top));
     }
+    ringWanted[at (agoPhrase)] = wantedDb;
+    ringWeight[at (agoPhrase)] = 0.001f + weight;
 
-    rideDb = juce::jmin (rideDb, wanted); // bajar es inmediato: la media de abajo lo reparte en el lookahead
-    ringGain[at (0)] = rideDb;
+    // 3) Movimiento de la ganancia: manda la voz, asi que los cambios caen en los huecos
+    constexpr int agoRide = agoPhrase + kGlideRadius;
+    float num = 0.0f, den = 0.0f;
+    for (int k = 0; k <= 2 * kGlideRadius; ++k)
+    {
+        const size_t i = at (agoPhrase + k);
+        const float w = glideWindow[static_cast<size_t> (k)] * ringWeight[i];
+        num += w * ringWanted[i];
+        den += w;
+    }
+    ringRide[at (agoRide)] = den > 0.0f ? num / den : 0.0f;
 
-    // Todos los valores de esta media ya respetan el pico que va a sonar, asi que la rampa llega a tiempo
-    float sum = 0.0f;
-    for (int k = 0; k < kSmoothHops; ++k)
-        sum += ringGain[at (k)];
-    smoothedGainDb = sum / static_cast<float> (kSmoothHops);
+    // 4) Techo: si un pico suelto lo pasaria, la ganancia ya viene bajando antes de que llegue
+    float peakNear = 0.0f;
+    for (int k = -(kCeilRadius + 2); k <= kCeilRadius + 2; ++k)
+        peakNear = juce::jmax (peakNear, ringPeak[at (agoRide + k)]);
+    ringCeil[at (agoRide)] = juce::jmin (0.0f, kCeilingDb - s.trim - ringRide[at (agoRide)] - ampToDb (peakNear));
 
-    // Red de seguridad por si Trim se mueve con audio ya dentro del lookahead
+    constexpr int agoOut = agoRide + kCeilRadius; // el tramo siguiente al que va a sonar
+    static_assert (agoOut == kLookHops - 2, "el lookahead no cuadra");
+    float ceil = 0.0f;
+    for (int k = -kCeilRadius; k <= kCeilRadius; ++k)
+        ceil += ringCeil[at (agoOut + k)];
+    smoothedGainDb = ringRide[at (agoOut)] + ceil / static_cast<float> (2 * kCeilRadius + 1);
+
+    // Red de seguridad exacta (por ejemplo, si Trim se mueve de golpe)
     const float dueDb = ampToDb (juce::jmax (ringPeak[at (kLookHops - 1)], ringPeak[at (kLookHops - 2)]));
-    const float totalDb = juce::jmin (smoothedGainDb + s.trim, kCeilingDb - dueDb, 24.0f);
+    const float totalDb = juce::jmin (smoothedGainDb + s.trim, kCeilingDb - dueDb, 36.0f);
     gainStep = (dbToAmp (totalDb) - gainNow) / static_cast<float> (hopSamples);
+
+    if (dueDb < s.floorDb)
+        return; // los silencios no cuentan en "Gain Ride Aplicado"
 
     if (! hasGainStats)
     {
@@ -469,12 +500,16 @@ void StemLevelerAudioProcessor::processInternal (juce::AudioBuffer<float>& buffe
     if (meterResetPending.exchange (false)) clearMeterState();
     if (reanalysisPending.exchange (false)) clearDetector();
 
-    // Al darle a play se vuelve a enganchar rapido con lo primero que suene
+    // Al darle a play se olvida lo que sono antes: solo cuenta lo que viene
     if (auto* head = getPlayHead())
         if (const auto pos = head->getPosition())
         {
             const bool playing = pos->getIsPlaying();
-            if (playing && ! wasPlaying) acquireHops = kAcquireHops;
+            if (playing && ! wasPlaying)
+            {
+                ringLocalPeak.fill (0.0f);
+                refLevelDb = -120.0f;
+            }
             wasPlaying = playing;
         }
 

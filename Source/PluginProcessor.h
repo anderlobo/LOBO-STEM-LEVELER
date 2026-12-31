@@ -9,9 +9,10 @@ class StemLevelerAudioProcessor : public juce::AudioProcessor
 {
 public:
     static constexpr int kHistorySize = 240;
-    static constexpr int kLookaheadMs = 80;
+    static constexpr int kLookaheadMs = 500;
     static constexpr int kPitchWinLen = 512;          // ventana de tono, sobre señal reducida a ~11 kHz
     static constexpr float kCeilingDb = -1.0f;        // la ganancia nunca lleva el pico por encima de esto
+    static constexpr float kPeakMarginDb = 2.2f;      // de la media de picos al pico tipico de la frase
     static constexpr float kAutoPeakTargetDb = -6.0f; // objetivo de Auto para voz (Peak)
     static constexpr float kAutoRmsTargetDb = -18.0f; // objetivo de Auto para el resto (RMS)
 
@@ -26,7 +27,6 @@ public:
    #endif
 
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
-    void reset() override;
     void processBlockBypassed (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
     juce::AudioProcessorEditor* createEditor() override;
@@ -92,14 +92,17 @@ private:
 
     double currentSampleRate = 44100.0;
 
-    // --- Retardo: el lookahead mide exactamente kLookHops tramos
-    static constexpr int kLookHops = 32;
-    static constexpr int kSmoothHops = kLookHops - 1; // media de la ganancia; cabe entera en el lookahead
-    static constexpr int kAcquireHops = 320;          // 0.8 s de audio activo
-    static constexpr float kAcquireTau = 0.06f;       // segundos
-    static constexpr int kRing = 256;                 // potencia de 2
+    // --- Tiempos, en tramos de 2.5 ms. El lookahead (500 ms) se reparte entre ver venir la frase,
+    //     suavizar el movimiento de la ganancia y llegar a tiempo al techo
+    static constexpr int kLookHops = 200;
+    static constexpr int kLevelRadius = 10;   // nivel local: +-25 ms
+    static constexpr int kGlideRadius = 50;   // movimiento de la ganancia: +-125 ms
+    static constexpr int kCeilRadius = 16;    // techo: +-40 ms
+    static constexpr int kFutureHops = kLookHops - 2 - kLevelRadius - kGlideRadius - kCeilRadius;
+    static constexpr int kMaxPastHops = 1000; // memoria maxima: 2.5 s
+    static constexpr int kRing = 2048;        // potencia de 2
     int hopSamples = 110;
-    int lookaheadSamples = 3520;
+    int lookaheadSamples = 22000;
     juce::AudioBuffer<float> delayBuffer;
     int delayWritePos = 0;
 
@@ -110,16 +113,20 @@ private:
     double hopSq = 0.0;
     std::array<float, kRing> ringPeak {};
     std::array<double, kRing> ringSq {};
-    std::array<float, kRing> ringGain {};
+    std::array<float, kRing> ringLocalPeak {}; // pico local (lineal); 0 = no cuenta para medir
+    std::array<float, kRing> ringLocalSq {};   // energia local
+    std::array<float, kRing> ringWanted {};    // ganancia que pide la frase
+    std::array<float, kRing> ringWeight {};    // cuanto manda cada tramo: la voz si, los huecos casi nada
+    std::array<float, kRing> ringRide {};      // ganancia ya suavizada
+    std::array<float, kRing> ringCeil {};      // recorte de ganancia por el techo
 
     // --- Ganancia
-    float rideDb = 0.0f;       // decision antes de suavizar
-    float phraseGainDb = 0.0f; // ganancia de la ultima frase, para recuperarla tras una pausa
-    bool resting = false;
-    int silentHops = 0;
-    int acquireHops = 0;       // tramos con voz que quedan de enganche rapido (inicio o tras una pausa)
-    bool wasPlaying = false;
+    std::array<float, kMaxPastHops + kFutureHops + 1> levelWindow {};
+    std::array<float, 2 * kGlideRadius + 1> glideWindow {};
+    int pastHops = 0;
+    float wantedDb = 0.0f;
     float refLevelDb = -120.0f;
+    bool wasPlaying = false;
     float smoothedGainDb = 0.0f;
     float gainNow = 1.0f;
     float gainStep = 0.0f;
@@ -127,7 +134,7 @@ private:
 
     struct Settings { bool usePeak; float target, smoothMs, floorDb, range, trim; };
     void finishHop (const Settings&);
-    float ringRmsDb (int hopsAgo, int count) const;
+    void updateLevelWindow (float smoothMs);
 
     // --- Medidores
     std::atomic<bool> meterResetPending { false };
